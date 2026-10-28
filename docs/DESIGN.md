@@ -261,7 +261,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 - [x] 관심사와 키워드가 전혀 겹치지 않는 콘텐츠는 다이제스트에 미포함 — **`SCORING_STRATEGY=jaccard`(기본) 기준.** `embedding` 전략은 하한선이 없어 미보장(§5 "알려진 한계")
 - [x] LLM 호출 실패가 전체 파이프라인을 멈추지 않음 (실패 격리 + `dead_letters` retry-then-park)
 - [x] pytest가 가짜 LLM provider로 비용 0원에 파이프라인 통과
-- [x] LLM 비용을 측정된 숫자로 README에 제시 (캐싱 전/후 비교 — 로컬 EXAONE 3.5 기준 토큰·시간)
+- [x] LLM 비용을 측정된 숫자로 README에 제시 (캐싱 전/후 비교 — 로컬 EXAONE 3.5 기준 토큰·시간, Anthropic Haiku 4.5 기준 토큰·시간·USD는 [ANTHROPIC-실측.md](./ANTHROPIC-실측.md))
 
 ---
 
@@ -278,7 +278,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 
 ## 11. 미해결 질문
 
-- ~~LLM 공급자 1순위?~~ → **잠정 해소(2026-06): 로컬 Ollama(EXAONE 3.5 2.4b).** 1순위였던 Anthropic(Claude Haiku)은 결제 불가로 실측하지 못함 — 코드 경로는 유지. Anthropic 대비 한국어 요약 품질 비교는 미측정. 근거: [OLLAMA.md](./OLLAMA.md)
+- ~~LLM 공급자 1순위?~~ → **잠정 해소(2026-06): 로컬 Ollama(EXAONE 3.5 2.4b).** 1순위였던 Anthropic(Claude Haiku)은 당시 결제 불가로 실측하지 못했고 코드 경로만 유지 → **2026-10-28 같은 코드로 실측 완료**(3건 $0.0199, 건당 ~5s): [ANTHROPIC-실측.md](./ANTHROPIC-실측.md). 한국어 요약 품질의 정량 비교는 여전히 미측정. 근거: [OLLAMA.md](./OLLAMA.md)
 - 다이제스트 발송 시각 (매일 1회·top-5는 확정, 시각과 사용자 설정은 V2)
 - ~~RSS 첫 소스 후보~~ → **해소(2026-06): 어피티 채택.** 아래 소스 조사 결과 참고.
 - 통제 어휘(canonical 태그) 초안 확보 방법 — 수동 시드 목록 vs 첫 수집분 키워드에서 추출 후 정리

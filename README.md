@@ -99,7 +99,7 @@ docker compose up -d --build  # postgres + redis + app + worker(+scheduler) 일�
 
   > 매 스케줄 실행마다 이미 요약한 글을 다시 부르지 않는다 — 소스·콘텐츠가 쌓일수록 절감폭이 커진다.
 - **중복 발송 0회** — 다이제스트 잡 재실행 시 `already_sent`로 재발송 없음.
-- Anthropic 경로(Claude Haiku) 단가 $1/$5 per 1M tok — 크레딧 충전 시 동일 코드로 측정 가능.
+- **Anthropic 경로(Claude Haiku 4.5) 실측(2026-10-28)** — 같은 코드로 어피티 3건: 호출 3회 / 15,278 tok / 14.96s / **$0.0199**(≈$0.0066/건), 재실행 0회. 상세: [docs/ANTHROPIC-실측.md](docs/ANTHROPIC-실측.md)
 - **점수 함수 진화 근거 (Jaccard → 임베딩, V3 방향)** — 토큰이 안 겹쳐 Jaccard가 0으로 놓치는 의미 동의어를, 임베딩 코사인(bge-m3, 로컬)이 잡아낸다. 실측:
 
   | 관심사 ↔ 콘텐츠 | Jaccard | 코사인 |
