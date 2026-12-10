@@ -1,5 +1,7 @@
 """html_to_text 단위 테스트 — 이 출력이 LLM 입력이자 읽기 시간 글자수의 기준이다."""
 
+import time
+
 import pytest
 
 from app.text import html_to_text
@@ -78,6 +80,68 @@ def test_unclosed_drop_tag_does_not_erase_following_article(tag: str) -> None:
     # 감수하고, 뒤따르는 글이 통째로 사라지지 않는 쪽을 고정한다.
     text = html_to_text(f"<p>앞 문단</p><{tag}>x = 1;<p>뒤 문단</p>")
     assert text == "앞 문단\nx = 1;\n뒤 문단"
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        # 닫는 태그는 이름이 같은 것만 짝이다 — </style>은 <script>를 닫지 못한다
+        ("<script>a</style>b</script>본문", "본문"),
+        # 짝 없는 <script> 뒤의 <style> 쌍은 그대로 지워진다
+        ("<script>가<style>p{}</style>나", "가나"),
+        # 짝 없는 태그가 여러 개여도 각각 태그만 지워지고 글은 남는다
+        ("<script>가<script>나<style>다", "가나다"),
+        # `>`가 없는 여는 태그(잘린 본문)는 지울 태그가 완성되지 않았다 — 앞의 글은 남는다
+        ("<p>본문</p><script src=", "본문"),
+        # 쌍을 지운 자리에서 앞뒤가 붙어 생긴 여는 태그도 지운다(파서가 뒷글을 삼키지 않게)
+        ("<scr<script>x</script>ipt>본문", "본문"),
+        # 이름이 script로 시작할 뿐인 태그는 대상이 아니다
+        ("<scripts>가</scripts>", "가"),
+    ],
+)
+def test_drop_tag_edge_cases(html: str, expected: str) -> None:
+    assert html_to_text(html) == expected
+
+
+# --- 적대적 입력에서도 입력 길이에 비례하는 시간 -------------------------------
+# html_to_text는 async 잡 안에서 도는 동기 CPU 작업이다. 느려지면 이벤트 루프가 멈춰
+# Arq 잡 타임아웃도 발동하지 못한다. 예전 정규식은 닫히지 않은 여는 태그가 많으면
+# 길이의 제곱으로 느려졌다(실측: 16 KB 0.10초 → 64 KB 1.56초 → 256 KB 25.1초).
+
+_ADVERSARIAL_UNITS = [
+    pytest.param("<script>x ", id="unclosed-script"),  # 예전 256 KB에 25.1초
+    pytest.param("<script a ", id="script-without-gt"),  # 예전 256 KB에 6.5초
+    pytest.param("<style>x ", id="unclosed-style"),
+    pytest.param("<script><style x ", id="mixed"),
+    pytest.param("</script >", id="closers-only"),
+]
+
+
+def _elapsed(html: str) -> float:
+    start = time.perf_counter()
+    html_to_text(html)
+    return time.perf_counter() - start
+
+
+@pytest.mark.parametrize("unit", _ADVERSARIAL_UNITS)
+def test_adversarial_256kb_input_finishes_quickly(unit: str) -> None:
+    html = unit * (256 * 1024 // len(unit))
+    # 지금은 0.05초 안팎이다. 2초는 느린 CI에서도 흔들리지 않을 만큼 넉넉하게 잡은
+    # 값이고, 그래도 예전 구현(25.1초·6.5초)은 확실히 걸린다.
+    assert _elapsed(html) < 2.0
+
+
+@pytest.mark.parametrize("unit", _ADVERSARIAL_UNITS[:2])
+def test_time_grows_linearly_with_input_length(unit: str) -> None:
+    # 길이를 4배로 늘리면 선형은 시간이 약 4배, 제곱은 약 16배가 된다. 그 사이인 10배를
+    # 기준으로 삼는다. 한 번의 측정은 다른 프로세스에 밀려 튈 수 있으므로 세 번 중
+    # 가장 빠른 값끼리 비교한다. 크기는 측정값이 타이머 잡음보다 충분히 크도록 잡았다
+    # (512 KB에 약 0.03~0.1초).
+    small = unit * (512 * 1024 // len(unit))
+    large = small * 4
+    fastest_small = min(_elapsed(small) for _ in range(3))
+    fastest_large = min(_elapsed(large) for _ in range(3))
+    assert fastest_large < fastest_small * 10
 
 
 def test_nested_lists_keep_each_item_on_its_own_line() -> None:

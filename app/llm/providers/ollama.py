@@ -32,6 +32,13 @@ _FORMAT: dict[str, Any] = {
     "required": ["summary_lines", "keywords"],
 }
 
+# 연결 타임아웃. 읽기(timeout 인자, 기본 120초)와 따로 둔다. 연결 거부는 즉시 실패하지만,
+# 패킷이 버려지는 경우(방화벽에 막힌 host.docker.internal)는 타임아웃까지 기다린다.
+# 숫자 하나로 전 단계를 덮으면 시도마다 120초 — 일시 장애 3회 연속으로 요약을 접기까지
+# (DESIGN §5) 3 x 120초 = 360초가 걸린다. 연결만 5초로 줄이면 15초에 끝난다.
+# 느린 것은 모델 로딩·생성(읽기)이지 로컬 서버와의 TCP 연결이 아니다.
+_CONNECT_TIMEOUT = 5.0
+
 _SYSTEM = (
     "너는 한국어 뉴스레터 큐레이터다. 주어진 본문을 한국어 3줄로 요약하고 핵심 키워드를 뽑아라. "
     "summary_lines에는 3개의 문장을, keywords에는 영문 소문자 canonical 형태의 키워드를 담는다. "
@@ -96,11 +103,13 @@ class OllamaProvider:
         if num_gpu is not None:
             self._options["num_gpu"] = num_gpu
         # 클라이언트는 한 번 만들어 재사용한다(커넥션 재사용). 첫 호출은 모델을 메모리에
-        # 로딩하느라 느릴 수 있어 타임아웃을 넉넉히 둔다.
+        # 로딩하느라 느릴 수 있어 읽기 타임아웃은 넉넉히 두고, 연결만 짧게 끊는다.
         # transport는 테스트용 주입구다(httpx.MockTransport). None이면 httpx 기본 전송을
         # 쓰므로 운영 동작은 그대로다. 덕분에 네트워크 없이 summarize() 본체를 검증한다.
         self._client = httpx.AsyncClient(
-            base_url=base_url.rstrip("/"), timeout=timeout, transport=transport
+            base_url=base_url.rstrip("/"),
+            timeout=httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT),
+            transport=transport,
         )
 
     async def summarize(self, *, title: str, body: str) -> LLMSummary:

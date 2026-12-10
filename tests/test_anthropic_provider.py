@@ -42,6 +42,15 @@ def test_connection_error_maps_to_transient():
     assert isinstance(_to_llm_error(exc), LLMTransientError)
 
 
+def test_timeout_maps_to_transient():
+    # 명시한 타임아웃(60초)에 걸린 호출은 APITimeoutError로 올라온다. 이것이 일시 장애로
+    # 분류돼야 "3회 연속이면 요약을 접는다"(DESIGN §5)가 잡 타임아웃보다 먼저 동작한다.
+    exc = anthropic.APITimeoutError(request=httpx.Request("POST", "https://api"))
+    mapped = _to_llm_error(exc)
+    assert isinstance(mapped, LLMTransientError)
+    assert not isinstance(mapped, LLMRateLimitError)
+
+
 def test_bad_request_maps_to_permanent():
     exc = anthropic.BadRequestError("400", response=_resp(400), body=None)
     mapped = _to_llm_error(exc)
@@ -172,6 +181,13 @@ async def test_summarize_maps_sdk_server_error_to_transient():
     assert not isinstance(excinfo.value, LLMRateLimitError)
 
 
+async def test_summarize_maps_sdk_timeout_to_transient():
+    exc = anthropic.APITimeoutError(request=httpx.Request("POST", "https://api"))
+    with pytest.raises(LLMTransientError) as excinfo:
+        await _summarize(exc)
+    assert not isinstance(excinfo.value, LLMRateLimitError)
+
+
 async def test_summarize_maps_sdk_bad_request_to_permanent_error():
     await _raises_permanent(anthropic.BadRequestError("400", response=_resp(400), body=None))
 
@@ -182,10 +198,10 @@ async def test_aclose_closes_the_client():
     assert client.closed
 
 
-# --- SDK 자동 재시도는 끈다 -----------------------------------------------------
+# --- SDK 자동 재시도는 끄고, 타임아웃은 명시한다 ---------------------------------
 
 
-def test_default_client_disables_sdk_retries(monkeypatch):
+def test_default_client_disables_sdk_retries_and_sets_timeout(monkeypatch):
     # 재시도는 잡(Arq Retry + full jitter)의 일이다(DESIGN §5). SDK가 따로 재시도하면
     # 429가 SDK 안에서 삼켜져 잡이 rate limit을 알지 못하고, 재시도가 두 겹이 된다.
     # 실제 SDK client를 만들지 않도록 생성자를 기록용 가짜로 바꿔 인자만 확인한다.
@@ -199,7 +215,15 @@ def test_default_client_disables_sdk_retries(monkeypatch):
 
     AnthropicProvider()
 
-    assert created == [{"max_retries": 0}]
+    assert len(created) == 1
+    assert created[0]["max_retries"] == 0
+    # SDK 기본 읽기 타임아웃은 600초다. 3회 연속 실패 = 1800초 = Arq job_timeout이라
+    # 잡 타임아웃이 먼저 터진다. 60초(실측 약 5초의 12배)면 3회가 180초에 끝난다.
+    timeout = created[0]["timeout"]
+    assert isinstance(timeout, anthropic.Timeout)
+    assert timeout.read == 60.0
+    assert timeout.connect == 5.0
+    assert set(created[0]) == {"max_retries", "timeout"}
 
 
 def test_injected_client_is_used_instead_of_building_one(monkeypatch):

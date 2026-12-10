@@ -30,6 +30,8 @@ services:
       timeout: 3s
       retries: 5
 
+  # postgres·redis에는 메모리 상한을 두지 않는다. redis는 Arq의 큐·잡 결과 키를 들고 있어
+  # 상한이나 eviction 정책(maxmemory)을 걸면 잡이 사라질 수 있다 — 기본값 그대로 둔다.
   redis:
     image: redis:7-alpine
     ports:
@@ -54,6 +56,9 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     ports:
       - "8000:8000"
+    # 실측 idle RSS 약 80MB. 상한은 폭주를 host 전체의 메모리 압박 대신 이 컨테이너의
+    # 재시작(restart 정책)으로 바꾸기 위한 안전망이라, 정상 동작이 닿지 않게 넉넉히 둔다(약 6배).
+    mem_limit: 512m
     restart: unless-stopped
     depends_on:
       migrate:
@@ -83,6 +88,10 @@ services:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # 실측 idle RSS: arq 약 82MB + scheduler 약 47MB = 약 129MB(같은 컨테이너).
+    # 피드 크기 상한 5MB 기준 배치 중 최대치는 약 160MB 이하로 추정 → 512m은 약 3배 여유.
+    # 너무 낮으면 정상적인 큰 배치가 OOM kill되므로, 추정 최대치에 바짝 붙이지 않는다.
+    mem_limit: 512m
     restart: unless-stopped
     depends_on:
       migrate:

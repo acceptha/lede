@@ -17,6 +17,11 @@ from app.embedding.provider import EmbeddingError
 
 logger = logging.getLogger("lede.embedding.ollama")
 
+# 연결 타임아웃. 읽기(timeout 인자, 기본 60초)와 따로 둔다 — 패킷이 버려지는 호스트
+# (방화벽에 막힌 host.docker.internal)에서 배치마다 60초씩 기다리지 않도록 연결만 5초로
+# 끊는다. LLM 쪽 Ollama provider와 같은 값·같은 이유다.
+_CONNECT_TIMEOUT = 5.0
+
 
 def _is_vector(value: Any) -> bool:
     # bool은 int의 하위 클래스라 따로 걸러낸다(True가 1.0으로 저장되는 것 방지)
@@ -57,7 +62,9 @@ class OllamaEmbeddingProvider:
         # 클라이언트는 한 번 만들어 재사용한다(커넥션 재사용).
         # transport는 테스트용 주입구(httpx.MockTransport). None이면 운영 동작 그대로.
         self._client = httpx.AsyncClient(
-            base_url=base_url.rstrip("/"), timeout=timeout, transport=transport
+            base_url=base_url.rstrip("/"),
+            timeout=httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT),
+            transport=transport,
         )
 
     async def embed(self, texts: list[str]) -> list[list[float]]:

@@ -41,6 +41,14 @@ class Settings(BaseSettings):
 
     # --- 수집 — 소스별 최대 시도 횟수 (결정론적 백오프, DESIGN §5) ---
     collect_max_tries: int = Field(default=3, gt=0)
+    # 피드 한 건의 크기 상한(바이트, 압축을 푼 뒤 기준). 넘으면 그 소스는 실패로 처리하고
+    # 재시도하지 않는다. feedparser는 문서 크기의 약 4.2배 메모리를 쓰고 파싱하는 동안
+    # 이벤트 루프를 막는다(실측: 18 MB 피드 → 약 92 MB, 4.9초). 기본 5 MB는 측정한 가장 큰
+    # 현실적 피드(50건 × 8,500자 = 0.63 MB)의 약 8배다. 근거는 app/collect/rss.py.
+    collect_max_feed_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
+    # 피드 한 건을 받는 전체 시간 상한(초). httpx의 타임아웃(15초)은 읽기 사이의 간격만
+    # 재므로, 조금씩 흘려보내는 서버가 잡 타임아웃(1800초)까지 수집을 붙잡을 수 있다.
+    collect_fetch_timeout_seconds: float = Field(default=30.0, gt=0)
 
     # --- LLM provider — 기본은 가짜 provider(비용 0). 공급자 선택 근거는 DESIGN §11 ---
     # ANTHROPIC_API_KEY는 SDK가 env에서 직접 읽음 — Settings에 두지 않음(로깅 유출 방지)
@@ -71,6 +79,16 @@ class Settings(BaseSettings):
     # --- 임베딩(V3 벡터 방향) — 기본 fake, ollama 시 bge-m3(다국어) ---
     embedding_provider: Literal["fake", "ollama"] = "fake"
     ollama_embed_model: str = "bge-m3"
+    # 한 번의 실행에서 임베딩할 최대 요약 수. 남은 요약은 다음 실행이 최신부터 이어서 채운다.
+    # 상한이 없으면 jaccard → embedding 전환 직후 밀린 요약이 전부 한 잡에 실린다
+    # (실측: 대기 9,900건 = 조회 9.1 MB, provider 호출 619회).
+    # 기본 160 = provider 배치(EMBED_BATCH 16건) × 10회. 두 가지를 보고 잡았다:
+    # (1) 하루에 새로 생기는 요약의 상한 SUMMARIZE_BATCH_LIMIT(50)의 3배 남짓이라, 평소엔
+    #     그날 요약을 전부 임베딩하고도 밀린 분량을 하루 110건 이상 줄인다.
+    # (2) 호출 10회는 최악(매번 읽기 타임아웃 60초)에도 600초 — 수집·요약과 함께 쓰는
+    #     job_timeout 1800초 안에 든다. 실제 임베딩 지연은 아직 재지 않았다 —
+    #     재고 나서 올린다(DESIGN §5 "측정 후에만 승급").
+    embed_batch_limit: int = Field(default=160, gt=0)
 
     # --- 점수 / 다이제스트 선정 ---
     # 점수 전략 — jaccard(토큰 겹침) | embedding(관심사↔콘텐츠 임베딩 코사인, V3)

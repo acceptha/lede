@@ -296,12 +296,50 @@ async def test_collect_feeds_passes_max_tries_from_ctx_settings_and_returns_dict
     assert result == {"sources": 2, "new": 5, "duplicate": 1, "failed": 1}
 
 
+async def test_collect_feeds_passes_feed_limits_from_ctx_settings_to_fetch_feed(monkeypatch):
+    # 크기·전체 시간 상한은 잡이 ctx의 설정에서 꺼내 fetch_feed에 넘긴다
+    # (fetch_feed는 전역 설정을 읽지 않는다).
+    seen: dict = {}
+
+    async def fake_fetch_feed(url, client, **kwargs):
+        seen.update(url=url, client=client, **kwargs)
+        return b"raw"
+
+    async def fake_collect(session, *, fetch, **kwargs):
+        assert await fetch("https://example.com/feed") == b"raw"
+        return CollectSummary(sources=1, new=0, duplicate=0, failed=0)
+
+    monkeypatch.setattr(w, "fetch_feed", fake_fetch_feed)
+    monkeypatch.setattr(w, "collect_all_sources", fake_collect)
+    client = object()
+    ctx = _ctx(collect_max_feed_bytes=1234, collect_fetch_timeout_seconds=7.5) | {
+        "http_client": client
+    }
+
+    await w.collect_feeds(ctx)
+
+    assert seen == {
+        "url": "https://example.com/feed",
+        "client": client,
+        "max_bytes": 1234,
+        "total_timeout": 7.5,
+    }
+
+
 async def test_embed_pending_returns_dict(monkeypatch):
+    seen: dict = {}
+
     async def fake(session, provider, **kwargs):
+        seen.update(kwargs)
         return EmbedResult(embedded=3, failed_batches=1)
 
     monkeypatch.setattr(w, "embed_pending_summaries", fake)
-    assert await w.embed_pending(_ctx()) == {"embedded": 3, "failed_batches": 1}
+    result = await w.embed_pending(_ctx(embed_batch_limit=7))
+
+    assert result == {"embedded": 3, "failed_batches": 1}
+    # 본체에는 기본값이 없다 — 상한은 ctx의 설정에서 건너가야 한다.
+    # 빠지면 밀린 요약 전부가 한 잡에 실린다(상한이 없던 때의 동작).
+    assert seen == {"batch_limit": 7}
 
 
 # --- summarize_pending: 429 → full jitter 재시도 -----------------------------

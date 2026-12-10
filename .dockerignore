@@ -2,8 +2,10 @@
 .gitignore
 .venv
 venv
-__pycache__
-*.py[cod]
+# 패턴은 컨텍스트 루트 기준이라 **/ 가 없으면 하위 폴더(app/**/__pycache__)는 걸러지지
+# 않는다 — host의 .pyc(다른 파이썬 버전용)가 이미지에 딸려 들어갔다.
+**/__pycache__
+**/*.py[cod]
 .pytest_cache
 .ruff_cache
 .mypy_cache

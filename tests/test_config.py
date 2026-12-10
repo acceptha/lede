@@ -9,6 +9,7 @@ Settings는 값을 (1) 생성자 인자 (2) 환경변수 (3) .env 순으로 찾�
 import pytest
 from pydantic import ValidationError
 
+from app.collect.rss import DEFAULT_MAX_FEED_BYTES, DEFAULT_TOTAL_TIMEOUT
 from app.config import Settings
 
 
@@ -38,6 +39,24 @@ def test_defaults_are_valid(monkeypatch):
 def test_unknown_choice_is_rejected(field, value):
     with pytest.raises(ValidationError):
         _settings(**{field: value})
+
+
+def test_feed_limit_defaults_match_fetch_feed_defaults(monkeypatch):
+    # 같은 기본값이 두 곳(설정, fetch_feed의 인자 기본값)에 있다. 운영 경로는 설정 값을
+    # 넘기지만, 설정 없이 fetch_feed를 부르는 쪽(scripts/)이 다른 상한으로 돌지 않게 고정한다.
+    for name in ("COLLECT_MAX_FEED_BYTES", "COLLECT_FETCH_TIMEOUT_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    settings = _settings()
+    assert settings.collect_max_feed_bytes == DEFAULT_MAX_FEED_BYTES == 5 * 1024 * 1024
+    assert settings.collect_fetch_timeout_seconds == DEFAULT_TOTAL_TIMEOUT == 30.0
+
+
+def test_feed_limits_are_read_from_environment(monkeypatch):
+    monkeypatch.setenv("COLLECT_MAX_FEED_BYTES", "1048576")
+    monkeypatch.setenv("COLLECT_FETCH_TIMEOUT_SECONDS", "12.5")
+    settings = _settings()
+    assert settings.collect_max_feed_bytes == 1048576
+    assert settings.collect_fetch_timeout_seconds == 12.5
 
 
 # --- DB URL 드라이버 -----------------------------------------------------------
@@ -128,8 +147,11 @@ def test_timezone_from_environment_is_validated(monkeypatch):
         ("digest_top_n", 1),
         ("digest_candidate_days", 1),
         ("summarize_batch_limit", 1),
+        ("embed_batch_limit", 1),
         ("summarize_max_chars", 1),
         ("collect_max_tries", 1),
+        ("collect_max_feed_bytes", 1),
+        ("collect_fetch_timeout_seconds", 0.5),  # 초 단위 실수 — 1초 미만도 받는다
         ("deadletter_max_attempts", 1),
         ("chars_per_min", 1),
         ("ollama_num_ctx", 1),
@@ -154,9 +176,15 @@ def test_numeric_boundary_is_accepted(field, value):
         ("digest_candidate_days", -1),
         ("summarize_batch_limit", 0),  # 0이면 요약이 영원히 한 건도 진행되지 않는다
         ("summarize_batch_limit", -1),
+        ("embed_batch_limit", 0),  # 0이면 임베딩이 영원히 한 건도 진행되지 않는다
+        ("embed_batch_limit", -1),
         ("summarize_max_chars", 0),
         ("collect_max_tries", 0),  # 0회 시도 = 수집하지 않음
         ("collect_max_tries", -1),
+        ("collect_max_feed_bytes", 0),  # 0바이트 상한 = 모든 피드를 거부
+        ("collect_max_feed_bytes", -1),
+        ("collect_fetch_timeout_seconds", 0),  # 0초 = 모든 수집이 즉시 시간 초과
+        ("collect_fetch_timeout_seconds", -1),
         ("deadletter_max_attempts", 0),  # 0이면 실패 한 번 없이도 park 조건이 참이 된다
         ("deadletter_max_attempts", -1),
         ("chars_per_min", 0),  # 읽기 시간 계산의 분모

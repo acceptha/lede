@@ -158,3 +158,17 @@ async def test_ollama_embed_connection_failure_raises_embedding_error(exc_type):
 
     with pytest.raises(EmbeddingError):
         await _embed(handler, ["가"])
+
+
+async def test_ollama_embed_connect_timeout_is_short_and_read_stays_long():
+    # 연결 5초 / 읽기 60초 — 실제 요청에 실려 나간 값으로 확인한다(LLM 쪽 provider와 같은 이유)
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, json={"embeddings": [[0.1, 0.2]]})
+
+    await _embed(handler, ["가"])
+
+    assert seen[0]["connect"] == 5.0
+    assert seen[0]["read"] == 60.0

@@ -37,6 +37,7 @@ from app.summarize.pipeline import (
     SummarizeResult,
     summarize_pending_contents,
 )
+from tests.integration.conftest import capture_statements
 from tests.integration.test_db_embedding import _vec
 
 pytestmark = pytest.mark.integration
@@ -150,6 +151,12 @@ async def _collect(session, fetch, **overrides) -> CollectSummary:
     params: dict = dict(max_tries=3, sleep=_no_sleep)
     params.update(overrides)
     return await collect_all_sources(session, fetch=fetch, **params)
+
+
+async def _embed(session, provider, **overrides) -> EmbedResult:
+    params: dict = dict(batch_limit=None)  # 상한을 시험하는 테스트만 값을 준다
+    params.update(overrides)
+    return await embed_pending_summaries(session, provider, **params)
 
 
 # --- 요약: 건별 커밋 ---------------------------------------------------------
@@ -467,6 +474,133 @@ async def test_collect_rerun_is_idempotent_and_stores_normalized_url(db_session)
     assert urls == {"https://e.com/a", "https://e.com/b"}  # 추적 쿼리 제거
 
 
+async def test_collect_rerun_sends_no_insert(db_session, db_engine):
+    """전부 이미 있는 글이면 두 번째 실행은 INSERT를 한 건도 보내지 않는다.
+
+    예전엔 글마다 본문을 실은 INSERT ... ON CONFLICT DO NOTHING을 보냈다. 이제는 피드당
+    조회 한 번으로 걸러 낸다. 집계(new·duplicate)는 전과 같다.
+    """
+    await _seed_source(db_session, "http://one/feed")
+    await _seed_source(db_session, "http://two/feed")
+    await db_session.commit()
+
+    async def fetch(url: str) -> bytes:
+        return FEED
+
+    with capture_statements(db_engine) as first_log:
+        first = await _collect(db_session, fetch)
+    with capture_statements(db_engine) as second_log:
+        second = await _collect(db_session, fetch)
+
+    assert first == CollectSummary(sources=2, new=2, duplicate=2, failed=0)
+    assert len(first_log.starting_with("INSERT INTO contents")) == 2  # 새 글 2건만
+    assert second == CollectSummary(sources=2, new=0, duplicate=4, failed=0)
+    assert second_log.starting_with("INSERT INTO contents") == []
+    # 확인 조회는 피드당 한 번 (소스 목록 조회는 FROM sources라 여기에 잡히지 않는다)
+    lookups = [s for s, _ in second_log.statements if "FROM contents" in s]
+    assert len(lookups) == 2
+
+
+async def test_collect_inserts_only_the_new_items_of_a_feed(db_session, db_engine):
+    """있는 글 2건 + 새 글 1건인 피드 → INSERT는 새 글 1건만.
+
+    충돌한 INSERT가 contents.id 시퀀스를 태우지 않는다는 것도 함께 본다: 새 글의 id가
+    바로 다음 번호(3)다. 예전처럼 있는 글 2건을 INSERT로 보냈다면 5가 된다.
+    """
+    await _seed_source(db_session)
+    await db_session.commit()
+    grown = FEED.replace(
+        b"</channel>",
+        b"<item><title>C</title><link>https://e.com/c</link>"
+        b"<description>body c</description></item></channel>",
+    )
+
+    async def first(url: str) -> bytes:
+        return FEED
+
+    async def second(url: str) -> bytes:
+        return grown
+
+    await _collect(db_session, first)
+    with capture_statements(db_engine) as log:
+        summary = await _collect(db_session, second)
+
+    assert (summary.new, summary.duplicate) == (1, 2)
+    assert len(log.starting_with("INSERT INTO contents")) == 1
+    rows = (await db_session.execute(select(Content.id, Content.original_url))).all()
+    assert sorted(rows) == [(1, "https://e.com/a"), (2, "https://e.com/b"), (3, "https://e.com/c")]
+
+
+async def test_items_sharing_url_or_hash_within_one_feed_are_stored_once(db_session):
+    """같은 피드 안에서 URL이나 본문이 겹치는 항목 — 조회 시점엔 둘 다 "없는 글"이다.
+
+    조회로는 걸러지지 않고 INSERT의 ON CONFLICT DO NOTHING이 흡수한다. new는 조회가 아니라
+    INSERT가 실제로 쓴 행 수라서, 겹친 항목은 duplicate로 집계된다.
+    """
+    await _seed_source(db_session)
+    await db_session.commit()
+    feed = b"""<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>
+<item><title>A</title><link>https://e.com/a</link><description>body a</description></item>
+<item><title>A again</title><link>https://e.com/a?utm_source=x</link>
+<description>body a, edited</description></item>
+<item><title>A mirror</title><link>https://e.com/mirror</link>
+<description>body a</description></item>
+<item><title>B</title><link>https://e.com/b</link><description>body b</description></item>
+</channel></rss>"""
+
+    async def fetch(url: str) -> bytes:
+        return feed
+
+    summary = await _collect(db_session, fetch)
+
+    assert (summary.new, summary.duplicate) == (2, 2)  # 같은 URL 1건 + 같은 본문 1건이 중복
+    titles = list(await db_session.scalars(select(Content.title).order_by(Content.id)))
+    assert titles == ["A", "B"]  # 먼저 나온 항목이 남는다
+
+    rerun = await _collect(db_session, fetch)
+    assert (rerun.new, rerun.duplicate) == (0, 4)
+
+
+async def test_item_inserted_by_another_run_after_the_lookup_is_counted_duplicate(
+    db_session, verify_session, monkeypatch
+):
+    """조회와 INSERT 사이에 다른 실행이 같은 글을 넣은 경우 — ON CONFLICT가 막는다.
+
+    fetch 시점에 다른 커넥션으로 글 하나를 먼저 넣는 것으로는 경합이 되지 않는다(조회가
+    그 뒤라 걸러진다). 그래서 조회가 끝난 직후에 끼워 넣는다: find_existing을 감싸
+    결과를 받은 다음 다른 커넥션이 같은 URL의 글을 커밋한다.
+    """
+    from app.collect import pipeline as collect_pipeline
+    from app.collect.repository import SqlContentSink
+
+    source_id = await _seed_source(db_session)
+    await db_session.commit()
+
+    class RacedSink(SqlContentSink):
+        async def find_existing(self, *, urls, content_hashes):
+            found = await super().find_existing(urls=urls, content_hashes=content_hashes)
+            await verify_session.execute(
+                Content.__table__.insert().values(
+                    source_id=source_id,
+                    title="from another run",
+                    content="other body",
+                    original_url="https://e.com/a",
+                    content_hash="other-hash",
+                )
+            )
+            return found
+
+    async def fetch(url: str) -> bytes:
+        return FEED
+
+    monkeypatch.setattr(collect_pipeline, "SqlContentSink", RacedSink)
+    summary = await _collect(db_session, fetch)
+
+    assert (summary.new, summary.duplicate) == (1, 1)  # A는 충돌, B만 새 글
+    titles = set(await verify_session.scalars(select(Content.title)))
+    assert titles == {"from another run", "B"}
+
+
 async def test_edited_article_with_same_url_is_not_collected_again(db_session):
     """본문이 수정돼 해시가 달라져도 URL이 같으면 같은 글 → 재요약·중복 수록 방지."""
     await _seed_source(db_session)
@@ -505,10 +639,10 @@ async def test_failed_embedding_batch_is_skipped_and_retried_next_run(db_session
             return [[0.1] * 1024 for _ in texts]
 
     provider = FlakyEmbedder()
-    result = await embed_pending_summaries(db_session, provider, batch_size=1)
+    result = await _embed(db_session, provider, batch_size=1)
     assert result == EmbedResult(embedded=2, failed_batches=1)
 
-    healed = await embed_pending_summaries(db_session, provider, batch_size=1)
+    healed = await _embed(db_session, provider, batch_size=1)
     assert healed == EmbedResult(embedded=1, failed_batches=0)  # NULL로 남은 1건만 다시
 
 
@@ -521,8 +655,87 @@ async def test_wrong_dimension_vectors_are_not_written(db_session):
         async def embed(self, texts: list[str]) -> list[list[float]]:
             return [[0.1] * 8 for _ in texts]
 
-    result = await embed_pending_summaries(db_session, WrongDim())
+    result = await _embed(db_session, WrongDim())
     assert result == EmbedResult(embedded=0, failed_batches=1)
+
+
+# --- 임베딩: 실행당 상한 · 배치 저장 ------------------------------------------
+
+
+async def _seed_numbered_summaries(session, n: int) -> list[int]:
+    """요약 n건을 만들고 summary_id를 만든 순서(id 오름차순)로 돌려준다.
+
+    요약문은 "s<번호>"다 — NumberedEmbedder가 그 번호를 벡터 첫 칸에 넣으므로,
+    "어느 벡터가 어느 행에 저장됐는가"를 확인할 수 있다.
+    """
+    ids = []
+    for i in range(n):
+        content_id = await _seed_summarized(session, keywords=["k"], key=f"n{i}", published_at=NOW)
+        summary = await session.scalar(select(Summary).where(Summary.content_id == content_id))
+        summary.summary = f"s{i}"
+        ids.append(summary.id)
+    await session.commit()
+    return ids
+
+
+class NumberedEmbedder:
+    """요약문 "s<번호>" → 첫 칸이 그 번호인 벡터. 받은 배치를 그대로 적어 둔다."""
+
+    def __init__(self) -> None:
+        self.batches: list[list[str]] = []
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        self.batches.append(list(texts))
+        return [_vec(float(text[1:])) for text in texts]
+
+
+async def _embedded_ids(session) -> list[int]:
+    stmt = select(Summary.id).where(Summary.embedding.is_not(None)).order_by(Summary.id)
+    return list(await session.scalars(stmt))
+
+
+async def test_embedding_stops_at_batch_limit_and_next_run_continues(db_session, verify_session):
+    """대기 5건·상한 3건 → 첫 실행은 최신 3건만, 두 번째 실행이 나머지 2건을 끝낸다."""
+    ids = await _seed_numbered_summaries(db_session, 5)
+    provider = NumberedEmbedder()
+
+    first = await _embed(db_session, provider, batch_limit=3, batch_size=2)
+
+    assert first == EmbedResult(embedded=3, failed_batches=0)
+    # 최신부터 정해진 순서로: [4, 3] 한 배치, [2] 한 배치 — 상한을 넘겨 부르지 않는다
+    assert provider.batches == [["s4", "s3"], ["s2"]]
+    assert await _embedded_ids(verify_session) == ids[2:]  # 커밋된 것만 본다
+
+    second = await _embed(db_session, provider, batch_limit=3, batch_size=2)
+
+    assert second == EmbedResult(embedded=2, failed_batches=0)
+    assert provider.batches[2:] == [["s1", "s0"]]  # 이미 채운 3건은 다시 보내지 않는다
+    assert await _embedded_ids(verify_session) == ids
+
+    third = await _embed(db_session, provider, batch_limit=3, batch_size=2)
+    assert third == EmbedResult(embedded=0, failed_batches=0)  # 두 번 더 돌려도 할 일이 없다
+    assert len(provider.batches) == 3
+
+
+async def test_embedding_batch_is_written_with_one_statement(db_session, db_engine, verify_session):
+    """배치 하나 = UPDATE 문 하나(executemany). 행마다 문을 보내지 않는다.
+
+    문 수만 줄이고 벡터를 엉뚱한 행에 쓰면 안 되므로, 행마다 자기 벡터가 들어갔는지도 본다.
+    """
+    ids = await _seed_numbered_summaries(db_session, 5)
+
+    with capture_statements(db_engine) as log:
+        result = await _embed(db_session, NumberedEmbedder(), batch_size=3)
+
+    assert result == EmbedResult(embedded=5, failed_batches=0)
+    updates = log.starting_with("UPDATE summaries")
+    assert len(updates) == 2  # 배치 2개(3건 + 2건) → 문 2개. 예전엔 행 수만큼(5개)
+    assert all(executemany for _, executemany in updates)
+
+    rows = (await verify_session.execute(select(Summary.id, Summary.embedding))).all()
+    assert len(rows) == 5
+    for summary_id, embedding in rows:
+        assert embedding[0] == float(ids.index(summary_id))  # "s<i>"의 벡터가 i번째 요약에
 
 
 # --- 다이제스트: 선정 · 발송 멱등성 ------------------------------------------

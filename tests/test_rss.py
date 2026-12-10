@@ -1,12 +1,24 @@
 """RSS 수집 단위 테스트 — 네트워크·DB·LLM 실호출 0회 (가짜 주입)."""
 
+import asyncio
+import gzip
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+import app.collect.pipeline as collect_pipeline
 from app.collect.hashing import compute_content_hash
-from app.collect.rss import USER_AGENT, FeedFetchError, RawEntry, fetch_feed, parse_feed
+from app.collect.rss import (
+    USER_AGENT,
+    FeedFetchError,
+    FeedTooLargeError,
+    RawEntry,
+    fetch_feed,
+    parse_feed,
+)
 from app.collect.service import collect_source
 
 SAMPLE_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -35,13 +47,27 @@ SAMPLE_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 
 class FakeSink:
-    """content_hash 집합으로 중복을 흉내내는 가짜 저장소."""
+    """content_hash 집합으로 중복을 흉내내는 가짜 저장소.
 
-    def __init__(self) -> None:
+    lookup_sees_nothing=True면 find_existing이 항상 "없다"고 답한다 — 조회와 INSERT 사이에
+    다른 실행이 같은 글을 넣은 경합을 흉내낸다(조회는 못 봤지만 INSERT는 충돌한다).
+    """
+
+    def __init__(self, *, lookup_sees_nothing: bool = False) -> None:
         self.seen: set[str] = set()
         self.rows: list[dict] = []
+        self.lookups = 0  # find_existing 호출 횟수
+        self.insert_attempts = 0  # add_if_absent 호출 횟수 (= DB로 보낸 INSERT 수)
+        self._lookup_sees_nothing = lookup_sees_nothing
+
+    async def find_existing(self, *, urls, content_hashes) -> tuple[set[str], set[str]]:
+        self.lookups += 1
+        if self._lookup_sees_nothing:
+            return set(), set()
+        return set(), self.seen & set(content_hashes)
 
     async def add_if_absent(self, *, content_hash: str, **fields) -> bool:
+        self.insert_attempts += 1
         if content_hash in self.seen:
             return False
         self.seen.add(content_hash)
@@ -319,6 +345,192 @@ async def test_fetch_feed_wraps_transport_errors(exc_type: type[httpx.TransportE
     assert isinstance(excinfo.value.__cause__, exc_type)
 
 
+# --- fetch: 크기·전체 시간 상한 ----------------------------------------------
+# 상한이 없으면 큰 피드·압축 폭탄이 그대로 메모리에 올라오고(feedparser는 문서 크기의
+# 약 4.2배를 쓴다), 조금씩 흘려보내는 서버가 잡 타임아웃까지 수집을 붙잡는다.
+
+_LIMIT = 4096  # 테스트용 크기 상한 — 운영 기본값(5 MB)을 그대로 쓰면 테스트가 무거워진다
+
+
+def _feed_of_size(size: int) -> bytes:
+    """정확히 size 바이트인 유효한 RSS 문서 (본문 길이로 크기를 맞춘다)."""
+    template = _rss(
+        "<item><title>t</title><link>https://example.com/big</link>"
+        "<description>{}</description></item>"
+    )
+    padding = size - len(template) + len(b"{}")
+    return template.replace(b"{}", b"a" * padding)
+
+
+async def test_fetch_feed_accepts_body_at_the_size_limit():
+    body = _feed_of_size(_LIMIT)  # 상한과 같은 크기까지는 받는다 (넘어야 끊는다)
+    assert len(body) == _LIMIT
+
+    async with _client(lambda request: httpx.Response(200, content=body)) as client:
+        raw = await fetch_feed("https://example.com/feed", client, max_bytes=_LIMIT)
+
+    assert raw == body
+    assert [e.url for e in parse_feed(raw)] == ["https://example.com/big"]
+
+
+async def test_fetch_feed_rejects_body_over_declared_content_length():
+    # 빠른 경로: Content-Length가 상한을 넘으면 본문을 읽기 전에 끊는다
+    body = _feed_of_size(_LIMIT + 1)
+    consumed: list[bytes] = []
+
+    async def stream() -> AsyncIterator[bytes]:
+        consumed.append(body)
+        yield body
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=stream(), headers={"Content-Length": str(len(body))})
+
+    async with _client(handler) as client:
+        with pytest.raises(FeedTooLargeError) as excinfo:
+            await fetch_feed("https://example.com/feed", client, max_bytes=_LIMIT)
+
+    assert consumed == []  # 본문 스트림을 한 조각도 꺼내지 않았다
+    assert "https://example.com/feed" in str(excinfo.value)
+    assert str(_LIMIT) in str(excinfo.value)
+
+
+async def test_fetch_feed_rejects_oversize_body_without_content_length():
+    # Content-Length만 믿으면 안 된다 — chunked 응답에는 그 헤더가 없다.
+    # 상한을 넘는 순간 끊고, 남은 조각은 받지 않는다.
+    yielded = 0
+
+    async def stream() -> AsyncIterator[bytes]:
+        nonlocal yielded
+        for _ in range(100):
+            yielded += 1
+            yield b"a" * 1024
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=stream())
+
+    async with _client(handler) as client:
+        with pytest.raises(FeedTooLargeError):
+            await fetch_feed("https://example.com/feed", client, max_bytes=_LIMIT)
+
+    assert yielded <= _LIMIT // 1024 + 1  # 4 KB 상한 → 5번째 조각에서 멈춘다 (100개 중)
+
+
+async def test_fetch_feed_rejects_gzip_body_that_expands_past_the_limit():
+    # 압축 폭탄: 보내는 크기(=Content-Length)는 상한보다 한참 작지만 풀면 넘는다.
+    # httpx가 gzip을 알아서 풀기 때문에 상한은 "푼 뒤의 크기"로 재야 한다.
+    plain = b"a" * (_LIMIT * 50)
+    compressed = gzip.compress(plain)
+    assert len(compressed) < _LIMIT < len(plain)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=compressed, headers={"Content-Encoding": "gzip"})
+
+    async with _client(handler) as client:
+        with pytest.raises(FeedTooLargeError):
+            await fetch_feed("https://example.com/feed", client, max_bytes=_LIMIT)
+
+
+async def test_fetch_feed_accepts_gzip_body_within_the_limit():
+    # 정상적인 gzip 응답은 풀린 내용으로 돌려준다
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=gzip.compress(SAMPLE_RSS), headers={"Content-Encoding": "gzip"}
+        )
+
+    async with _client(handler) as client:
+        raw = await fetch_feed("https://example.com/feed", client, max_bytes=_LIMIT)
+
+    assert raw == SAMPLE_RSS
+
+
+async def test_fetch_feed_bounds_total_time_of_a_trickling_response():
+    # 조각 사이 간격(0.01초)은 어떤 읽기 타임아웃에도 걸리지 않지만, 전체로는 끝나지 않는다.
+    # 예전에는 이런 서버가 잡 타임아웃(1800초)까지 수집을 붙잡을 수 있었다.
+    async def trickle() -> AsyncIterator[bytes]:
+        while True:
+            yield b" "
+            await asyncio.sleep(0.01)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=trickle())
+
+    async with _client(handler) as client:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(FeedFetchError) as excinfo:
+            await fetch_feed(
+                "https://example.com/feed", client, max_bytes=10**9, total_timeout=0.05
+            )
+        elapsed = loop.time() - started
+
+    # 시간 초과는 다시 해 볼 만한 실패다 — 재시도하지 않는 FeedTooLargeError가 아니어야 한다
+    assert not isinstance(excinfo.value, FeedTooLargeError)
+    assert "https://example.com/feed" in str(excinfo.value)
+    assert elapsed < 2.0  # 0.05초 근처에서 끊긴다 (느린 CI를 감안한 넉넉한 상한)
+
+
+async def test_fetch_feed_bounds_total_time_before_headers_arrive():
+    # 본문뿐 아니라 응답 헤더를 기다리는 시간도 전체 시간에 들어간다
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        return httpx.Response(200, content=SAMPLE_RSS)
+
+    async with _client(handler) as client:
+        with pytest.raises(FeedFetchError):
+            await fetch_feed("https://example.com/feed", client, total_timeout=0.05)
+
+
+# --- 재시도 루프: 크기 초과는 다시 받지 않는다 --------------------------------
+# 본체의 나머지 동작(백오프 값·소스 격리·커밋)은 실 DB로
+# tests/integration/test_pipeline_jobs.py가 검증한다. 여기서는 DB 없이 볼 수 있는
+# "어떤 오류를 재시도하는가"만 본다.
+
+
+class _FakeSession:
+    async def commit(self) -> None:
+        return None
+
+
+async def _collect_failing_with(monkeypatch, error: FeedFetchError) -> tuple[int, list[float], int]:
+    """모든 fetch가 error로 실패할 때 (fetch 횟수, 대기 목록, 실패 소스 수)."""
+
+    async def one_feed(session):
+        return [SimpleNamespace(source_id=1, feed_url="https://example.com/feed")]
+
+    monkeypatch.setattr(collect_pipeline, "list_source_feeds", one_feed)
+    calls = 0
+    slept: list[float] = []
+
+    async def fetch(url: str) -> bytes:
+        nonlocal calls
+        calls += 1
+        raise error
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    summary = await collect_pipeline.collect_all_sources(
+        _FakeSession(),  # type: ignore[arg-type]
+        fetch=fetch,
+        max_tries=3,
+        sleep=sleep,
+    )
+    return calls, slept, summary.failed
+
+
+async def test_oversize_feed_is_not_retried(monkeypatch):
+    calls, slept, failed = await _collect_failing_with(monkeypatch, FeedTooLargeError("too big"))
+    # 다시 받아도 같은 크기다 — 한 번만 받고, 백오프도 기다리지 않고, 실패로 집계한다
+    assert (calls, slept, failed) == (1, [], 1)
+
+
+async def test_other_fetch_errors_are_still_retried(monkeypatch):
+    calls, slept, failed = await _collect_failing_with(monkeypatch, FeedFetchError("timeout"))
+    assert calls == 3
+    assert len(slept) == 2  # 시도 사이마다 한 번씩
+    assert failed == 1
+
+
 # --- collect orchestration -------------------------------------------------
 
 
@@ -338,3 +550,41 @@ async def test_collect_source_is_idempotent_on_rerun():
     assert second.new == 0
     assert second.duplicate == 2
     assert len(sink.rows) == 2
+
+
+async def test_collect_source_does_not_send_known_items_to_the_sink():
+    # 이미 있는 글은 조회 한 번으로 걸러지고 INSERT(본문 전송)까지 가지 않는다
+    sink = FakeSink()
+    await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
+    assert (sink.lookups, sink.insert_attempts) == (1, 2)
+
+    second = await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
+
+    assert (sink.lookups, sink.insert_attempts) == (2, 2)  # 조회만 한 번 더, INSERT는 0회
+    assert (second.new, second.duplicate) == (0, 2)
+
+
+async def test_collect_source_counts_new_from_the_insert_not_from_the_lookup():
+    # 조회는 "없다"고 했지만 그사이 다른 실행이 넣었다 → INSERT가 충돌한다.
+    # new는 조회 결과가 아니라 INSERT가 실제로 쓴 행 수여야 한다.
+    sink = FakeSink(lookup_sees_nothing=True)
+    await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
+
+    raced = await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
+
+    assert sink.insert_attempts == 4  # 조회가 못 걸렀으니 INSERT까지 갔다
+    assert (raced.new, raced.duplicate) == (0, 2)
+    assert len(sink.rows) == 2
+
+
+async def test_collect_source_skips_the_lookup_for_an_empty_feed():
+    async def empty(url: str) -> bytes:
+        return (
+            b"""<?xml version="1.0"?><rss version="2.0"><channel><title>t</title></channel></rss>"""
+        )
+
+    sink = FakeSink()
+    result = await collect_source(source_id=1, feed_url="x", fetch=empty, sink=sink)
+
+    assert (result.fetched, result.new, result.duplicate) == (0, 0, 0)
+    assert sink.lookups == 0
