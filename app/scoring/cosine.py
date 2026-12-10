@@ -15,6 +15,10 @@ def mean_vector(vectors: list[list[float]]) -> list[float]:
         return []
     n = len(vectors)
     dim = len(vectors[0])
+    # 길이가 섞인 입력은 여기서 이름 있는 오류로 끊는다. 확인하지 않으면 짧은 벡터에서
+    # IndexError가 나거나, 긴 벡터의 뒤쪽 성분이 말없이 버려진 평균이 나온다.
+    if any(len(v) != dim for v in vectors):
+        raise ValueError(f"차원 불일치: 벡터 길이가 섞여 있다 {sorted({len(v) for v in vectors})}")
     return [sum(v[i] for v in vectors) / n for i in range(dim)]
 
 
