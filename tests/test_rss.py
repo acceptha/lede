@@ -2,6 +2,7 @@
 
 import asyncio
 import gzip
+import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -263,6 +264,166 @@ def _atom(entries: str) -> bytes:
 )
 def test_parse_feed_cases(raw: bytes, expected: list[RawEntry]) -> None:
     assert parse_feed(raw) == expected
+
+
+def _item(*, title: str = "t", link: str = "https://example.com/a", body: str = "body") -> str:
+    return (
+        f"<item><title>{title}</title><link>{link}</link><description>{body}</description></item>"
+    )
+
+
+@pytest.fixture
+def rss_log():
+    """lede.collect.rss 로거의 레코드를 모은다.
+
+    caplog을 쓰지 않는 이유: 앱이 한 번 뜨면(다른 테스트가 app.main을 import)
+    setup_logging이 'lede' 로거의 propagate를 끈다. caplog은 루트 로거에서 받으므로
+    테스트 실행 순서에 따라 레코드가 보이기도 안 보이기도 한다. 로거에 직접 붙인다.
+    """
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Collect(level=logging.WARNING)
+    logger = logging.getLogger("lede.collect.rss")
+    logger.addHandler(handler)
+    yield records
+    logger.removeHandler(handler)
+
+
+# --- 링크: http(s) 절대 URL만 ---------------------------------------------------
+# 저장된 URL은 그대로 이메일의 href가 된다.
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "javascript:alert(1)",  # 클릭하면 실행되는 링크
+        "JavaScript:alert(1)",
+        "data:text/html,hi",
+        "mailto:a@example.com",
+        "ftp://example.com/a",
+        "file:///etc/passwd",
+        "/article/abc",  # 상대 경로 — 메일에서는 갈 곳이 없다
+        "article/abc",
+        "//example.com/a",  # 스킴 없는 URL
+        "http://",  # 호스트 없음
+    ],
+)
+def test_parse_feed_skips_entries_without_an_http_link(link: str, rss_log) -> None:
+    raw = _rss(_item(link=link) + _item(title="Kept", link="https://example.com/kept"))
+    entries = parse_feed(raw)
+    assert [e.url for e in entries] == ["https://example.com/kept"]
+    # 건너뛴 수는 피드당 한 번 로그로 남는다 — 아니면 "새 글 0건"과 구분되지 않는다
+    (record,) = rss_log
+    assert record.getMessage() == "feed_entries_skipped"
+    assert (record.bad_link, record.no_text, record.kept) == (1, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://example.com/a",
+        "http://example.com/a",
+        "HTTPS://Example.com/a",  # 대소문자는 뒤 단계(normalize_url)가 정리한다
+        "https://example.com:8443/a?x=1#frag",
+        "https://한글.example/글",
+    ],
+)
+def test_parse_feed_keeps_http_and_https_links(link: str) -> None:
+    assert [e.url for e in parse_feed(_rss(_item(link=link)))] == [link]
+
+
+def test_parse_feed_does_not_log_when_nothing_is_skipped(rss_log) -> None:
+    parse_feed(SAMPLE_RSS)  # 링크 없는 항목은 예전부터 조용히 건너뛴다
+    assert rss_log == []
+
+
+# --- 본문: 글자가 없는 글은 수집하지 않는다 ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<![CDATA[<img src="https://example.com/a.png"/>]]>',  # 이미지뿐
+        "<![CDATA[<p>  </p><br/><div></div>]]>",  # 빈 태그뿐
+        "<![CDATA[&nbsp; &nbsp;]]>",
+    ],
+)
+def test_parse_feed_skips_entries_whose_body_has_no_text(body: str, rss_log) -> None:
+    # 수집하면 요약 단계가 빈 본문을 LLM에 보내고, 모델이 제목만으로 요약을 지어낸다
+    raw = _rss(_item(body=body) + _item(title="Kept", link="https://example.com/kept"))
+    assert [e.title for e in parse_feed(raw)] == ["Kept"]
+    (record,) = rss_log
+    assert (record.bad_link, record.no_text, record.kept) == (0, 1, 1)
+
+
+def test_parse_feed_keeps_raw_body_so_content_hash_is_unchanged() -> None:
+    # 글자 유무 판정에만 html_to_text를 쓴다 — 저장하는 body는 원문(HTML) 그대로여야
+    # 이미 수집한 글의 content_hash가 바뀌지 않는다(바뀌면 전부 새 글로 다시 수집·요약된다)
+    html = "<p>본문 <b>강조</b></p>"
+    (entry,) = parse_feed(_rss(_item(body=f"<![CDATA[{html}]]>")))
+    assert entry.body == html  # 태그가 남아 있다 = 판정용 텍스트로 바꿔 저장하지 않았다
+    assert compute_content_hash(entry.body) == compute_content_hash(html)
+
+
+# --- 제목: HTML 타입일 때만 태그·엔티티를 푼다 -------------------------------------
+
+
+def _atom_entry(title_xml: str) -> bytes:
+    return _atom(
+        f"""<entry>
+          {title_xml}
+          <link rel="alternate" href="https://example.com/a"/>
+          <id>https://example.com/a</id>
+          <updated>2026-06-09T10:00:00Z</updated>
+          <content type="html">body</content>
+        </entry>"""
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # 플레인 텍스트 제목 — feedparser가 이미 풀어 준다. 건드리지 않는다
+        pytest.param(_rss(_item(title="M&amp;A")), "M&A", id="rss-plain-ampersand"),
+        pytest.param(
+            # `<String>`이 태그로 읽혀 사라지면 안 된다
+            _rss(_item(title="List&lt;String&gt; guide")),
+            "List<String> guide",
+            id="rss-plain-angle-brackets",
+        ),
+        pytest.param(
+            _rss(_item(title="<![CDATA[List<String> guide]]>")),
+            "List<String> guide",
+            id="rss-cdata-angle-brackets",
+        ),
+        pytest.param(_rss(_item(title="a &lt; b")), "a < b", id="rss-plain-less-than"),
+        # HTML 타입 — 엔티티가 남아 온다. 풀지 않으면 이메일에 `M&amp;amp;A`로 보인다
+        pytest.param(_rss(_item(title="<![CDATA[M&amp;A]]>")), "M&A", id="rss-cdata-entity"),
+        pytest.param(
+            _atom_entry('<title type="html">Q&amp;amp;A: List&amp;lt;T&amp;gt;</title>'),
+            "Q&A: List<T>",
+            id="atom-html",
+        ),
+        pytest.param(
+            _atom_entry('<title type="html">&lt;b&gt;Bold&lt;/b&gt; M&amp;amp;A</title>'),
+            "Bold M&A",
+            id="atom-html-with-tags",
+        ),
+        pytest.param(
+            _atom_entry('<title type="text">Q&amp;A: List&lt;T&gt;</title>'),
+            "Q&A: List<T>",
+            id="atom-text",
+        ),
+        pytest.param(_atom_entry("<title>M&amp;A</title>"), "M&A", id="atom-default-type"),
+    ],
+)
+def test_parse_feed_title(raw: bytes, expected: str) -> None:
+    (entry,) = parse_feed(raw)
+    assert entry.title == expected
 
 
 @pytest.mark.parametrize(
