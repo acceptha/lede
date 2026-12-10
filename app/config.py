@@ -33,8 +33,12 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "exaone3.5:2.4b"  # 한국어 특화 (LG EXAONE 3.5)
     # Ollama 컨텍스트 창(토큰). 지정하지 않으면 서버 기본값이 적용돼 긴 본문이
-    # 조용히 잘린다 → 명시한다. 값의 적정성은 미측정(docs/OLLAMA.md).
+    # 조용히 잘린다 → 명시한다. 8192는 본문 상한 12000자(약 5,560토큰)가 다 들어가는 값
+    # (실측: docs/OLLAMA.md).
     ollama_num_ctx: int = Field(default=8192, gt=0)
+    # GPU에 올릴 레이어 수. 비워 두면 Ollama가 정한다. 0이면 CPU만 사용 — VRAM이 작은
+    # GPU에서 모델 로딩이 CUDA 오류로 죽을 때의 우회 수단 (docs/OLLAMA.md 트러블슈팅)
+    ollama_num_gpu: int | None = Field(default=None, ge=0)
     # 임베딩(V3 벡터 방향) — 기본 fake, ollama 시 bge-m3(다국어)
     embedding_provider: Literal["fake", "ollama"] = "fake"
     ollama_embed_model: str = "bge-m3"

@@ -66,7 +66,7 @@ FastAPI: /interests(관심사 CRUD) · /dead-letters(관측) · /docs(Swagger)
 | 액션 | Before → After (측정 방법) |
 |---|---|
 | content_hash 캐싱 | 재실행 시 LLM 호출 3회 → **0회**, 4,229토큰 → **0**, 79.7s → **~0s** (구조화 로그의 `llm_usage` 집계, EXAONE 3.5 로컬 3건) |
-| FakeProvider 주입 | 테스트 118개 전체 실행 중 LLM 실호출·비용 **0** (provider `call_count`로 검증) |
+| FakeProvider 주입 | 테스트 119개 전체 실행 중 LLM 실호출·비용 **0** (provider `call_count`로 검증) |
 | provider 추상화 | Anthropic → Ollama 교체 시 파이프라인 코드 수정 **0줄** (env 1줄) |
 | UNIQUE 제약 idempotency | 파이프라인 2회 연속 실행 시 재요약 0회·중복 발송 0회 (실 Postgres 통합 테스트로 자동 증명) |
 | 임베딩 점수 전략 추가(V3) | 토큰이 안 겹치는 `AI↔인공지능` 매칭 Jaccard 0.000 → 코사인 **0.828** (bge-m3, pgvector) |

@@ -22,7 +22,7 @@
 의미 매칭: `AI↔인공지능` Jaccard **0.0** → 임베딩 코사인 **0.828** (토큰 안 겹쳐도 의미로 매칭)
 
 ### 규모/품질
-테스트 **118개**(단위 92 + 통합 26) · GitHub Actions CI 2잡(ruff·mypy·테스트·이미지 빌드) · 기능 단위 증분 커밋(conventional commits)
+테스트 **119개**(단위 93 + 통합 26) · GitHub Actions CI 2잡(ruff·mypy·테스트·이미지 빌드) · 기능 단위 증분 커밋(conventional commits)
 
 ### 파이프라인
 `collect_feeds → summarize_pending → embed_pending → build_and_send_digest` (매일 스케줄, 전 단계 멱등)

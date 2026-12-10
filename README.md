@@ -87,7 +87,7 @@ docker compose up -d --build  # postgres + redis + migrate(1회) + app + worker(
 
 ## 측정된 숫자 (비용 최적화 근거)
 
-- **테스트 비용 $0** — `pytest` 118개(단위 92 + 통합 26), `FakeProvider` 주입으로 **실 LLM 호출 0회**.
+- **테스트 비용 $0** — `pytest` 119개(단위 93 + 통합 26), `FakeProvider` 주입으로 **실 LLM 호출 0회**.
 - **로컬 추론 $0** — Ollama(EXAONE 3.5 2.4b) 기사 1건 요약: prompt ~500–3700 tok / 출력 ~60–150 tok / **비용 $0(로컬)**. JSON 로그 예:
   ```json
   {"msg":"llm_usage","provider":"ollama","model":"exaone3.5:2.4b","prompt_tokens":2460,"eval_tokens":116,"cost_usd":0}
@@ -100,6 +100,7 @@ docker compose up -d --build  # postgres + redis + migrate(1회) + app + worker(
   | **캐시 적용(재실행)** | **0** | **0** | ~0s |
 
   > 매 스케줄 실행마다 이미 요약한 글을 다시 부르지 않는다 — 소스·콘텐츠가 쌓일수록 절감폭이 커진다.
+- **컨텍스트 창을 명시하지 않으면 긴 글이 조용히 잘린다** — 12,000자 본문을 Ollama 서버 기본값으로 보내면 5,560토큰 중 2,050토큰만 들어갔다. `num_ctx=8192`를 명시해 전부 읽게 했다(긴 글 18.8s → 45.2s, 보통 길이 글은 동일). 상세: [docs/OLLAMA.md](docs/OLLAMA.md)
 - **중복 발송 0회** — 다이제스트 잡 재실행 시 `already_sent`로 재발송 없음.
 - **Anthropic 경로(Claude Haiku 4.5) 실측(2026-10-28)** — 같은 코드로 어피티 3건: 호출 3회 / 15,278 tok / 14.96s / **$0.0199**(≈$0.0066/건), 재실행 0회. 상세: [docs/ANTHROPIC-실측.md](docs/ANTHROPIC-실측.md)
 - **점수 함수 진화 근거 (Jaccard → 임베딩, V3 방향)** — 토큰이 안 겹쳐 Jaccard가 0으로 놓치는 의미 동의어를, 임베딩 코사인(bge-m3, 로컬)이 잡아낸다. 실측:

@@ -60,10 +60,13 @@ class OllamaProvider:
         base_url: str = "http://localhost:11434",
         model: str = "exaone3.5:2.4b",
         num_ctx: int = 8192,
+        num_gpu: int | None = None,
         timeout: float = 120.0,
     ) -> None:
         self._model = model
-        self._num_ctx = num_ctx
+        self._options: dict[str, Any] = {"temperature": 0, "num_ctx": num_ctx}
+        if num_gpu is not None:
+            self._options["num_gpu"] = num_gpu
         # 클라이언트는 한 번 만들어 재사용한다(커넥션 재사용). 첫 호출은 모델을 메모리에
         # 로딩하느라 느릴 수 있어 타임아웃을 넉넉히 둔다.
         self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout)
@@ -76,7 +79,7 @@ class OllamaProvider:
             "keep_alive": "30m",  # 모델을 메모리에 유지 → 배치/반복 호출 시 콜드 로딩 회피
             # num_ctx를 명시하지 않으면 서버 기본 컨텍스트 창이 적용돼 긴 본문이
             # 오류 없이 잘린다. 입력 상한(summarize_max_chars)과 함께 맞춘다.
-            "options": {"temperature": 0, "num_ctx": self._num_ctx},
+            "options": self._options,
             "messages": [
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": f"제목: {title}\n\n본문:\n{body}"},

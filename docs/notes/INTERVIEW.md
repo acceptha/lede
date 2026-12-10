@@ -112,7 +112,7 @@
 ## G. 테스트 · CI
 
 **Q23. 테스트 전략은?**
-- 단위 92(순수 로직·API·잡의 재시도 변환은 가짜 주입) + 통합 26(실 Postgres). pytest 마커로 분리. 잡 본체(수집·요약·임베딩·발송)는 세션과 provider를 인자로 받는 함수라 Arq 없이 실 DB + 가짜 provider로 검증한다(`tests/integration/test_pipeline_jobs.py`) — 실패 처리 주장을 테스트로 증명하는 곳. 단위는 DB 없이 빠르게, 통합은 `TEST_DATABASE_URL`로. **실 LLM 호출 0회**(FakeProvider).
+- 단위 93(순수 로직·API·잡의 재시도 변환은 가짜 주입) + 통합 26(실 Postgres). pytest 마커로 분리. 잡 본체(수집·요약·임베딩·발송)는 세션과 provider를 인자로 받는 함수라 Arq 없이 실 DB + 가짜 provider로 검증한다(`tests/integration/test_pipeline_jobs.py`) — 실패 처리 주장을 테스트로 증명하는 곳. 단위는 DB 없이 빠르게, 통합은 `TEST_DATABASE_URL`로. **실 LLM 호출 0회**(FakeProvider).
 
 **Q24. 통합 테스트 격리는 어떻게?**
 - 전용 `lede_test` DB, 매 테스트 전 전 테이블 TRUNCATE, create_all은 멱등. repo에 세션 주입해 실 SQL(ON CONFLICT·UNIQUE·`<=>`)을 검증.

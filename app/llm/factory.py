@@ -23,5 +23,6 @@ def get_provider(settings: Settings) -> LLMProvider:
             base_url=settings.ollama_base_url,
             model=settings.ollama_model,
             num_ctx=settings.ollama_num_ctx,
+            num_gpu=settings.ollama_num_gpu,
         )
     raise ValueError(f"unknown llm_provider: {settings.llm_provider!r}")

@@ -65,3 +65,16 @@ def test_rejected_request_is_permanent():
     mapped = _to_llm_error(_status_error(404))  # 예: 모델 이름 오타
     assert isinstance(mapped, LLMError)
     assert not isinstance(mapped, LLMTransientError)
+
+
+# --- 요청 옵션 ---------------------------------------------------------------
+
+
+def test_options_set_context_window_and_optional_gpu_layers():
+    from app.llm.providers.ollama import OllamaProvider
+
+    default = OllamaProvider(num_ctx=4096)
+    assert default._options == {"temperature": 0, "num_ctx": 4096}  # num_gpu는 Ollama에 맡김
+
+    cpu_only = OllamaProvider(num_gpu=0)
+    assert cpu_only._options["num_gpu"] == 0  # 0도 "지정됨"이다 — 빠뜨리면 안 된다

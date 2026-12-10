@@ -22,7 +22,7 @@
 |------|-----|
 | 커밋 | 기능 단위 conventional commits, 증분 개발 (`git log --oneline`) |
 | 이메일 발송 | 렌더링·발송 idempotency·재시도까지 구현. **실 sender(SES)는 미구현** — 현재 `FakeEmailSender` |
-| 테스트 | **118개** (단위 92 + 통합 26), CI에서 자동 실행. 잡 본체의 실패 처리는 실 DB 통합 테스트로 검증 |
+| 테스트 | **119개** (단위 93 + 통합 26), CI에서 자동 실행. 잡 본체의 실패 처리는 실 DB 통합 테스트로 검증 |
 | CI | GitHub Actions 2잡(unit·integration) 녹색 |
 | LLM 비용(테스트) | **$0** — 가짜 provider 주입, 실 호출 0회 |
 | LLM 비용(운영) | **$0** — 로컬 모델(Ollama) 또는 저비용 API 선택 |
