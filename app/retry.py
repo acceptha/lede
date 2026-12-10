@@ -17,8 +17,16 @@ def deterministic_backoff(attempt: int, base: float = 2.0) -> float:
 
 
 def full_jitter(attempt: int, base: float = 2.0) -> float:
-    """random(0, base·2**(attempt-1)). LLM 재시도 전용.
+    """uniform(0, base·2**(attempt-1)) 초. LLM 재시도 전용.
 
-    상한은 지수로 키우되 실제 대기는 [0, 상한) 균등 무작위 → 재시도 파도를 분산.
+    attempt는 1부터(Arq의 job_try). 상한은 deterministic_backoff(attempt, base)와 같다:
+    base=2.0이면 attempt=1 → [0, 2], 2 → [0, 4], 3 → [0, 8]. 상한(cap)은 따로 없다 —
+    attempt는 잡의 MAX_TRIES가 묶는다.
+
+    지수가 attempt가 아니라 attempt-1인 점에 주의: 첫 재시도의 상한이 2·base가 아니라
+    base다. (DESIGN §5 본문은 base × 2**attempt로 적혀 있어 한 단계 어긋난다 — 이 함수의
+    동작이 현행이고 tests/test_retry.py가 고정한다.)
+
+    상한은 지수로 키우되 실제 대기는 그 안에서 균등 무작위 → 재시도 파도를 분산.
     """
     return random.uniform(0, deterministic_backoff(attempt, base))
