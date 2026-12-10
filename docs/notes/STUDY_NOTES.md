@@ -25,15 +25,15 @@
 |---|:---:|---|
 | `Protocol` 기반 provider 추상화 | ✅ | `app/llm/provider.py`, `email/sender.py`, `embedding/provider.py` |
 | 키워드 전용 인자 `*` | ✅ | 거의 모든 함수 |
-| `async with` · `zip(strict=True)` | ✅ | `worker.py:235`, `SessionFactory()` 전반 |
+| `async with` · `zip(strict=True)` | ✅ | `embedding/pipeline.py:54`, 잡의 `ctx["session_factory"]()` |
 | `content_hash` UNIQUE 중복 차단 | ✅ | `models.py:65` |
 | `digests(user_id, digest_date)` UNIQUE | ✅ | `models.py:115` |
-| `digests.status` pending→sent | ✅ | `models.py:120`, `worker.py:198` |
-| dead-letter + park | ✅ | `models.py:139`, `worker.py:110` |
-| `Retry(defer=full_jitter)` | ✅ | `worker.py:124`, `retry.py` |
+| `digests.status` pending→sent | ✅ | `models.py:127`, `digest/pipeline.py:64` |
+| dead-letter + park | ✅ | `models.py:146`, `summarize/pipeline.py:56` |
+| `Retry(defer=full_jitter)` | ✅ | `worker.py:83`, `retry.py` |
 | 임베딩 + pgvector 코사인 | ✅ | `app/embedding/`, `scoring/cosine.py` |
 | Arq Redis 키·in-progress 락·JobStatus | ✅ | 라이브러리 내부 (`.venv/arq/`)에서 확인 |
-| **mypy** | ❌ | 미도입 — [TODO_MYPY.md](../TODO_MYPY.md) |
+| **mypy** | ✅ | 2026-12-10 도입 — [TODO_MYPY.md](../TODO_MYPY.md) |
 | **fan-out/fan-in (`gather` 수집)** | ❌ | 미적용 — [TODO_FANOUT.md](../TODO_FANOUT.md) |
 | **멱등성 키 (Idempotency-Key)** | ❌ | 교과서 패턴. **채택 안 함** — SES 미지원 |
 | **Outbox 패턴** | ❌ | 교과서 패턴. **채택 안 함** — 테이블+워커 추가 비용 |
@@ -47,9 +47,9 @@
 | # | 장치 | 위치 | 막는 것 |
 |---|---|---|---|
 | 1 | `(user_id, digest_date)` UNIQUE | `models.py:115` | 같은 날 다이제스트 **행**의 중복 생성 |
-| 2 | `if digest.status == "sent"` | `worker.py:198` | 이미 보낸 다이제스트의 **재발송** |
+| 2 | `if digest.status == "sent"` | `digest/pipeline.py:64` | 이미 보낸 다이제스트의 **재발송** |
 
-**남은 구멍:** `sender.send()` 성공(`worker.py:205`)과 `session.commit()`(`worker.py:213`) 사이에
+**남은 구멍:** `sender.send()` 성공(`digest/pipeline.py:71`)과 `mark_sent` 커밋(`digest/pipeline.py:76-77`) 사이에
 프로세스가 죽으면 `status`가 `pending`으로 남아 재발송된다.
 외부 호출은 DB 트랜잭션에 넣을 수 없는 구조적 한계 (at-least-once).
 **지금은 sender가 fake라 실제 문제가 아니다** — SES를 붙일 때 다뤄야 할 지점.
@@ -62,7 +62,7 @@
 
 ## 0단계 — 지도
 
-**프로젝트 전체 = `app/worker.py:243` 네 줄**
+**프로젝트 전체 = `app/worker.py:121`의 `run_pipeline` 네 단계** (2026-12-10 이후 잡은 얇은 래퍼이고, 각 단계의 본체는 `app/*/pipeline.py`에 있다)
 
 ```python
 async def run_pipeline(ctx: dict) -> dict:
@@ -480,9 +480,9 @@ def wakeup(self):
 > 형식: **무엇이 / 왜 지금은 괜찮고 / 언제 문제가 되며 / 어떻게 고칠지**
 
 **① `embed_pending`의 커밋 타이밍**
-> "`summarize_pending`은 재시도 전에 진행분을 커밋하는데(`worker.py:122`), `embed_pending`은 루프가 끝난 뒤 한 번만 커밋합니다. 중간 배치에서 실패하면 앞선 배치의 임베딩도 함께 롤백되죠. 임베딩은 로컬 Ollama라 비용이 0이어서 지금은 문제없지만, 유료 임베딩 API로 바꾸면 배치마다 커밋하도록 고쳐야 합니다."
+> (2026-12-10 해소 — 지금은 요약은 건별, 임베딩은 배치별로 커밋한다. 아래는 고치기 전의 답변이고, 이제는 "이런 약점이 있었고 이렇게 고쳤다"로 말하면 된다.) "`summarize_pending`은 재시도 전에 진행분을 커밋하는데, `embed_pending`은 루프가 끝난 뒤 한 번만 커밋합니다. 중간 배치에서 실패하면 앞선 배치의 임베딩도 함께 롤백되죠. 임베딩은 로컬 Ollama라 비용이 0이어서 지금은 문제없지만, 유료 임베딩 API로 바꾸면 배치마다 커밋하도록 고쳐야 합니다."
 
-**② mypy 미도입**
+**② mypy 미도입** (2026-12-10 해소 — CI에 도입됨. 아래는 도입 전 답변)
 > "Protocol로 provider를 추상화했는데 정합성을 검증하는 도구가 없습니다. 테스트는 Fake만 주입해서 실제 provider는 한 번도 실행되지 않고요. CI에 `mypy app/`을 넣는 게 다음 작업입니다." → [TODO_MYPY.md](../TODO_MYPY.md)
 
 **③ 점수 함수 관찰 트리거**
@@ -500,5 +500,5 @@ def wakeup(self):
 
 - [ ] **2단계 마무리 실습** — sync vs async 시간 비교 ([PRACTICE.md](./PRACTICE.md) 2-1)
 - [ ] **3단계 FastAPI** — `main.py` → `router.py` → `schema.py`, `Depends` 의존성 주입
-- [ ] mypy 실제 도입 ([TODO_MYPY.md](../TODO_MYPY.md))
+- [x] mypy 실제 도입 ([TODO_MYPY.md](../TODO_MYPY.md)) — 2026-12-10
 - [ ] `embed_pending` 배치별 commit 검토

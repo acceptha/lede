@@ -53,7 +53,7 @@ FastAPI: /interests(관심사 CRUD) · /dead-letters(관측) · /docs(Swagger)
 
 - **LLM 경로 = full jitter** (`random(0, base × 2^attempt)`): 병렬 요약이 공유 rate limit(429)에 걸리면 동시 실패→동시 재시도하는 thundering herd 발생 → 무작위 대기로 분산
 - **RSS·이메일 발송 경로 = 결정론적 지수 백오프**: 피드마다 호스트가 다르고 발송은 하루 1통이라 herd가 없음 → 무작위화는 불필요한 복잡도. 누락이 아닌 의도적 구분임을 설계 문서에 명시 (발송 sender는 현재 Fake — SES 실발송은 미구현)
-- 요약 3회 실패 시 `dead_letters` 테이블에 park(retry-then-park) → 한 콘텐츠의 영구 실패가 파이프라인 전체를 멈추지 않음. `GET /dead-letters`로 관측
+- 요약이 영구 오류로 3회 실패 시 `dead_letters` 테이블에 park(retry-then-park, 공급자 일시 장애는 세지 않음) → 한 콘텐츠의 영구 실패가 파이프라인 전체를 멈추지 않음. `GET /dead-letters`로 관측
 
 **해결 (Action) 4 — LLM 비용을 추상화·캐싱·측정으로 통제**
 
@@ -66,14 +66,14 @@ FastAPI: /interests(관심사 CRUD) · /dead-letters(관측) · /docs(Swagger)
 | 액션 | Before → After (측정 방법) |
 |---|---|
 | content_hash 캐싱 | 재실행 시 LLM 호출 3회 → **0회**, 4,229토큰 → **0**, 79.7s → **~0s** (구조화 로그의 `llm_usage` 집계, EXAONE 3.5 로컬 3건) |
-| FakeProvider 주입 | 테스트 61개 전체 실행 중 LLM 실호출·비용 **0** (provider `call_count`로 검증) |
+| FakeProvider 주입 | 테스트 118개 전체 실행 중 LLM 실호출·비용 **0** (provider `call_count`로 검증) |
 | provider 추상화 | Anthropic → Ollama 교체 시 파이프라인 코드 수정 **0줄** (env 1줄) |
 | UNIQUE 제약 idempotency | 파이프라인 2회 연속 실행 시 재요약 0회·중복 발송 0회 (실 Postgres 통합 테스트로 자동 증명) |
 | 임베딩 점수 전략 추가(V3) | 토큰이 안 겹치는 `AI↔인공지능` 매칭 Jaccard 0.000 → 코사인 **0.828** (bge-m3, pgvector) |
 
 **배운 점 (Takeaway)**
 
-재시도·캐싱·중복 방지는 코드 로직보다 DB 제약과 큐의 계약으로 강제할 때 깨지지 않는다. 다시 한다면 dead-letter 재처리(수동 replay) API를 첫 슬라이스에 포함시킬 것.
+재시도·캐싱·중복 방지는 코드 로직보다 DB 제약과 큐의 계약으로 강제할 때 깨지지 않는다. dead-letter 재처리 API(`DELETE /dead-letters/{id}`)는 리뷰 뒤에야 넣었는데, 다시 한다면 첫 슬라이스에 포함시킬 것. 그리고 단계별 테스트가 초록이어도 전 단계를 이어서 돌리는 검증을 일찍 둘 것 — 기본 설정에서 임베딩 단계가 파이프라인을 멈추는 버그를 그게 없어서 늦게 찾았다.
 
 ---
 

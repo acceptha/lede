@@ -44,13 +44,25 @@
 - **RSS·이메일 발송 = 결정론적 백오프**: RSS는 호스트가 달라 한 대상에 안 몰리고, 발송은 하루 1통이라 herd 없음 → 무작위화 불필요. (DESIGN §5, `app/retry.py`) ※ 발송 sender는 현재 Fake — SES 실발송은 미구현이라는 점을 먼저 밝힐 것.
 
 **Q10. 한 콘텐츠 요약이 실패하면 어떻게 되나요?**
-- 실패 격리: 해당 콘텐츠만 dead-letter 기록 후 `continue`, 배치는 계속. 429(공유 한도)만 예외적으로 잡 전체를 jitter로 백오프·재시도.
+- 실패 격리: 해당 콘텐츠만 처리하고 `continue`, 배치는 계속. 오류는 "다시 하면 될 일인가"로 세 갈래다(`app/llm/provider.py`, `app/summarize/pipeline.py`).
+  - **영구 오류**(잘못된 구조화 출력, 4xx) → dead-letter 기록.
+  - **일시 장애**(연결 실패·타임아웃·5xx) → dead-letter에 쌓지 않고 다음 실행으로 미룸. 3회 연속이면 공급자가 죽은 것으로 보고 그 실행의 요약을 접음.
+  - **429**(공유 한도) → 잡 전체를 full jitter로 재시도. 마지막 시도에서도 429면 잡을 죽이지 않고 이미 요약된 글로 다이제스트까지 진행.
+- 요약은 **건별 커밋**이라 도중에 죽어도 끝난 요약은 남는다(재요약 0회).
+
+**Q10-1. 왜 일시 장애를 dead-letter에 안 쌓나요? (리뷰에서 나온 버그)**
+- 처음엔 모든 실패를 같은 `LLMError`로 세서 attempts를 올렸다. 그러면 Ollama가 3일 꺼져 있는 것만으로 밀린 글이 전부 park되어 영구 제외된다 — 글 탓이 아닌데 글을 벌주는 구조. 서버가 꺼진 것과 요청이 거부된 것을 예외 타입으로 구분해 고쳤다. 검증: `test_provider_outage_does_not_fill_dead_letters`.
+
+**Q10-2. 요약을 왜 건별로 커밋하나요? (리뷰에서 나온 버그)**
+- 처음엔 배치 끝에 한 번만 커밋했다. 로컬 LLM은 건당 수십 초라 50건이면 잡 타임아웃(1800초)에 닿을 수 있는데, 그러면 그때까지의 요약이 전부 롤백되어 같은 LLM 호출을 다시 한다. "재요약 0회"가 정상 경로에서만 참이었던 것. LLM을 기다리는 동안 트랜잭션을 열어두지도 않는다. 검증: `test_summaries_survive_a_crash_later_in_the_batch`.
 
 **Q11. dead-letter를 어떻게 설계했나요? 무한 재시도는 어떻게 막나요?**
-- `dead_letters(job_type, content_id, attempts, error)` upsert(대상당 1행, attempts 누적). `attempts >= 임계(기본 3)`이면 `select_pending`에서 제외(**park**). → 일시적 실패는 재실행으로 자가 치유, 영구 실패는 N회 후 park. `GET /dead-letters`로 관측. (커밋 `c0565ee`)
+- `dead_letters(job_type, content_id, attempts, error)` upsert(대상당 1행, attempts 누적). `attempts >= 임계(기본 3)`이면 `select_pending`에서 제외(**park**). → 영구 오류만 여기에 쌓이고 N회 후 park(일시 장애는 Q10). `GET /dead-letters`로 관측, `DELETE /dead-letters/{id}`로 park 해제(원인을 고친 뒤 다시 시도시키는 수단). (커밋 `c0565ee`)
 
 **Q12. 재시도가 안전한 근거는?**
-- 모든 단계가 멱등. 재실행이 곧 재시도인데도 content_hash·발송 UNIQUE·embedding NULL 조회로 중복이 0. dead-letter park가 무한 루프를 막음.
+- 모든 단계가 멱등. 재실행이 곧 재시도인데도 content_hash·URL UNIQUE·발송 UNIQUE·embedding NULL 조회로 중복이 0. dead-letter park가 무한 루프를 막음.
+- 재시도 단위는 경로마다 다르다. RSS는 **소스 단위**(잡 안에서 실패한 소스만 다시), 요약 429와 발송 실패는 **잡 단위**(Arq `Retry`). RSS를 잡 단위로 재시도하면 멀쩡한 소스를 다시 긁고, 잡의 재시도 횟수를 수집이 다 써서 429 재시도 여유가 사라진다.
+- 다이제스트 날짜는 잡 인자라 재시도가 자정을 넘겨도 같은 날짜로 처리된다.
 
 ---
 
@@ -63,7 +75,7 @@
 - 정규화(공백 접기)한 본문의 sha256. 같은 글이 표기 흔들림에 관계없이 같은 해시 → 중복 차단 + 요약 캐시 키. (`app/collect/hashing.py`)
 
 **Q15. 마이그레이션은 어떻게 관리하나요?**
-- Alembic(async). 수동 DDL 금지. `docker compose up` 시 worker가 `alembic upgrade head` 자동 실행. 스키마 변경은 반드시 마이그레이션으로.
+- Alembic(async). 수동 DDL 금지. `docker compose up` 시 `migrate` 단계가 `alembic upgrade head`와 seed를 먼저 수행하고, 성공해야 app·worker가 뜬다. 스키마 변경은 반드시 마이그레이션으로. CI는 테스트 스키마를 마이그레이션으로 만들고 `alembic check`로 모델과의 어긋남을 잡는다.
 
 ---
 
@@ -100,13 +112,14 @@
 ## G. 테스트 · CI
 
 **Q23. 테스트 전략은?**
-- 단위 54(순수 로직·API는 가짜 주입) + 통합 7(실 Postgres). pytest 마커로 분리. 단위는 DB 없이 빠르게, 통합은 `TEST_DATABASE_URL`로. **실 LLM 호출 0회**(FakeProvider).
+- 단위 92(순수 로직·API·잡의 재시도 변환은 가짜 주입) + 통합 26(실 Postgres). pytest 마커로 분리. 잡 본체(수집·요약·임베딩·발송)는 세션과 provider를 인자로 받는 함수라 Arq 없이 실 DB + 가짜 provider로 검증한다(`tests/integration/test_pipeline_jobs.py`) — 실패 처리 주장을 테스트로 증명하는 곳. 단위는 DB 없이 빠르게, 통합은 `TEST_DATABASE_URL`로. **실 LLM 호출 0회**(FakeProvider).
 
 **Q24. 통합 테스트 격리는 어떻게?**
 - 전용 `lede_test` DB, 매 테스트 전 전 테이블 TRUNCATE, create_all은 멱등. repo에 세션 주입해 실 SQL(ON CONFLICT·UNIQUE·`<=>`)을 검증.
 
 **Q25. CI 구성은?**
-- GitHub Actions 2잡: `test`(단위, DB 불필요) + `integration`(postgres 서비스 `pgvector/pgvector:pg16`). push/PR마다 ruff+pytest 게이트.
+- GitHub Actions 2잡: `test`(ruff → mypy → 단위 테스트 → 이미지 빌드) + `integration`(postgres 서비스 `pgvector/pgvector:pg16`, 마이그레이션 적용 → `alembic check` → 통합 테스트). 의존성은 `uv.lock` 고정 버전으로 설치.
+- mypy를 넣은 이유: Protocol은 상속이 없고 테스트는 Fake만 주입하므로, 실제 provider의 시그니처가 인터페이스와 어긋나도 테스트로는 안 드러난다. factory의 반환 타입이 검사 지점이다. 일부러 인자명을 바꿔 잡히는 것까지 확인했다.
 
 ---
 
@@ -116,7 +129,7 @@
 - stdlib JSON 포매터로 `lede.*` 로그를 stdout에(비용·토큰·잡 결과 파싱 가능) + `dead_letters` 테이블 + 잡 결과 dict. (DESIGN §2, 커밋 `42cf162`)
 
 **Q27. `docker compose up` 한 줄로 어떻게 다 뜨나요?**
-- worker 커맨드: `alembic upgrade head && python -m app.seed && (scheduler &) && exec arq`. postgres/redis healthcheck + `depends_on: service_healthy`로 순서 보장.
+- 한 번 돌고 끝나는 `migrate` 서비스가 마이그레이션+seed를 하고, app·worker는 `depends_on: service_completed_successfully`로 그 뒤에 뜬다(예전엔 worker가 겸해서 app이 테이블 생성 전에 요청을 받을 수 있었다). worker 컨테이너는 스케줄러와 arq를 함께 띄우고 `wait -n`으로 감시해, 둘 중 하나가 죽으면 컨테이너가 내려가 재시작된다(스케줄러만 조용히 죽는 상황 방지).
 
 ---
 
@@ -127,6 +140,11 @@
 
 **Q29. 왜 seed 유저 1명? 인증은?**
 - MVP는 단일 유저로 파이프라인 검증에 집중. 스키마는 멀티유저(`user_id` FK) 유지, 가입/JWT는 V2. 스코프 크리프 방지.
+
+**Q29-1. 코드 리뷰에서 나온 가장 아픈 지적은? (2026-12 리뷰)**
+- **기본 설정에서 파이프라인이 끝까지 안 돌았다.** 가짜 임베딩 provider가 8차원 벡터를 내는데 컬럼은 `vector(1024)`라, 임베딩 단계에서 DB 오류가 나 다이제스트까지 가지 못했다. 단계별 테스트는 다 통과했지만 전 단계를 이어서 돌리는 검증이 없어서 몰랐다. 교훈: 단위가 초록이어도 끝에서 끝까지 한 번은 돌려 봐야 한다.
+- **다이제스트 날짜가 하루 밀렸다.** 컨테이너 시계는 UTC인데 `date.today()`를 썼다. KST 08:00은 UTC 전날 23:00. 날짜는 스케줄 타임존으로 계산하고 잡 인자로 넘기게 고쳤다(`app/clock.py`).
+- **워커 잡에 테스트가 없었다.** 잡이 전역 세션 팩토리를 직접 써서 주입이 안 됐다. 본체를 `app/*/pipeline.py`로 빼고 잡은 얇게 만든 뒤에야 재시도·격리 분기를 검증할 수 있었다.
 
 **Q30. 다시 만든다면 무엇을 바꾸겠나요? (열린 질문)**
 - 예: run_pipeline이 배치 요약을 한 잡에서 처리 → 대량이면 콘텐츠 단위 잡으로 팬아웃; 임베딩 차원 하드코딩 대신 모델 메타 관리; 점수 threshold 관찰 트리거 자동화 등.

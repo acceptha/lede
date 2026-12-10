@@ -152,7 +152,7 @@ monkeypatch로 가짜 대체할 뿐이고, 내부 로직을 검증하지 않는�
 
 리팩터링 전에 테스트를 먼저 붙인다 — **테스트 없이 동시성 코드를 고치면 안 된다.**
 
-- [ ] `collect_feeds` 단위 테스트 추가 (가짜 fetch + 가짜 sink)
+- [x] 수집 테스트 추가 — `tests/integration/test_pipeline_jobs.py` (2026-12-10, 가짜 fetch + 실 DB)
   - 소스 3개 중 1개가 `httpx.HTTPError`를 던져도 나머지 2개가 수집되는가 (실패 격리)
   - `failed` 카운트가 맞는가
   - 재실행 시 `duplicate`로 세는가 (멱등성)
@@ -162,7 +162,7 @@ monkeypatch로 가짜 대체할 뿐이고, 내부 로직을 검증하지 않는�
 
 ## 7. 체크리스트
 
-- [ ] `collect_feeds` 단위 테스트 선행 작성
+- [x] 수집 테스트 선행 작성 (2026-12-10)
 - [ ] `MAX_CONCURRENT_FETCH` 상수 추가 (`app/worker.py`)
 - [ ] `collect_source` 시그니처 결정 (fetch 분리 여부)
 - [ ] fan-out/fan-in 적용
