@@ -11,6 +11,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, RedisDsn, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# DB URL에 허용하는 유일한 스킴. 앱·워커·Alembic 모두 async 엔진이라 asyncpg만 쓴다 (DESIGN §2)
+ASYNC_DB_SCHEME = "postgresql+asyncpg"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -19,15 +22,28 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # 앱 메타
+    # 필드는 관심사별로, 파이프라인이 흐르는 순서(수집 → 요약 → 임베딩 → 점수·다이제스트
+    # → 발송)대로 둔다. 검증 함수는 필드 뒤에 모은다 — 필드 목록이 한눈에 읽히도록.
+
+    # --- 앱 메타 ---
     app_name: str = "lede"
     environment: str = "local"
 
-    # 영속 / 캐시
+    # --- 영속 / 큐 ---
+    # async 드라이버(asyncpg)만 허용 — 아래 _database_url_must_use_asyncpg 참고
     database_url: str = "postgresql+asyncpg://lede:lede@postgres:5432/lede"
     redis_url: RedisDsn = RedisDsn("redis://redis:6379/0")
 
-    # LLM — 기본은 가짜 provider(비용 0). 공급자 선택 근거는 DESIGN §11
+    # --- 스케줄러 — 매일 정해진 시각에 run_pipeline enqueue (DESIGN §2) ---
+    schedule_hour: int = Field(default=8, ge=0, le=23)
+    schedule_minute: int = Field(default=0, ge=0, le=59)
+    schedule_timezone: str = "Asia/Seoul"
+
+    # --- 수집 — 소스별 최대 시도 횟수 (결정론적 백오프, DESIGN §5) ---
+    collect_max_tries: int = Field(default=3, gt=0)
+
+    # --- LLM provider — 기본은 가짜 provider(비용 0). 공급자 선택 근거는 DESIGN §11 ---
+    # ANTHROPIC_API_KEY는 SDK가 env에서 직접 읽음 — Settings에 두지 않음(로깅 유출 방지)
     llm_provider: Literal["fake", "anthropic", "ollama"] = "fake"
     anthropic_model: str = "claude-haiku-4-5"  # 저비용 모델로 시작 (DESIGN §5 비용 최적화)
     # Ollama(로컬, 무료). 컨테이너에서는 host.docker.internal로 host의 Ollama 접근
@@ -40,24 +56,55 @@ class Settings(BaseSettings):
     # GPU에 올릴 레이어 수. 비워 두면 Ollama가 정한다. 0이면 CPU만 사용 — VRAM이 작은
     # GPU에서 모델 로딩이 CUDA 오류로 죽을 때의 우회 수단 (docs/OLLAMA.md 트러블슈팅)
     ollama_num_gpu: int | None = Field(default=None, ge=0)
-    # 임베딩(V3 벡터 방향) — 기본 fake, ollama 시 bge-m3(다국어)
-    embedding_provider: Literal["fake", "ollama"] = "fake"
-    ollama_embed_model: str = "bge-m3"
-    chars_per_min: int = Field(default=500, gt=0)  # 읽기 시간 계산용 분당 글자수
+
+    # --- 요약 ---
     # LLM에 보내는 본문 상한(글자). 초과분은 잘라서 보낸다 — 비용·컨텍스트 창 통제.
     summarize_max_chars: int = Field(default=12000, gt=0)
     # 한 번의 실행에서 요약할 최대 건수 — 잡 시간(job_timeout)과 메모리의 상한.
     # 남은 글은 다음 실행이 이어서 처리한다(조회가 "요약 없는 글"이라 자동으로 이어짐).
     summarize_batch_limit: int = Field(default=50, gt=0)
-    # ANTHROPIC_API_KEY는 SDK가 env에서 직접 읽음 — Settings에 두지 않음(로깅 유출 방지)
+    # 읽기 시간 계산용 분당 글자수 — LLM에 묻지 않고 직접 계산한다 (DESIGN §5)
+    chars_per_min: int = Field(default=500, gt=0)
+    # dead-letter — 요약 실패가 이 횟수 이상이면 park(재시도 제외) (DESIGN §5)
+    deadletter_max_attempts: int = Field(default=3, gt=0)
 
-    # 수집 — 소스별 최대 시도 횟수 (결정론적 백오프, DESIGN §5)
-    collect_max_tries: int = Field(default=3, gt=0)
+    # --- 임베딩(V3 벡터 방향) — 기본 fake, ollama 시 bge-m3(다국어) ---
+    embedding_provider: Literal["fake", "ollama"] = "fake"
+    ollama_embed_model: str = "bge-m3"
 
-    # 스케줄러 — 매일 정해진 시각에 run_pipeline enqueue (DESIGN §2)
-    schedule_hour: int = Field(default=8, ge=0, le=23)
-    schedule_minute: int = Field(default=0, ge=0, le=59)
-    schedule_timezone: str = "Asia/Seoul"
+    # --- 점수 / 다이제스트 선정 ---
+    # 점수 전략 — jaccard(토큰 겹침) | embedding(관심사↔콘텐츠 임베딩 코사인, V3)
+    scoring_strategy: Literal["jaccard", "embedding"] = "jaccard"
+    digest_top_n: int = Field(default=5, gt=0)  # 점수 상위 N건만 담음 (DESIGN §5)
+    # 후보 기간(일) — 이보다 오래된 글은 다이제스트 후보에서 제외 (DESIGN §5 적용 정책 4)
+    digest_candidate_days: int = Field(default=7, gt=0)
+
+    # --- 이메일 발송 ---
+    email_provider: Literal["fake"] = "fake"  # 실 SES는 미구현 (DESIGN §8)
+    seed_user_email: str = "me@example.com"  # 0단계 "내 메일" 수신자 — .env에서 덮어쓴다
+
+    # --- 검증 ---
+
+    @field_validator("database_url")
+    @classmethod
+    def _database_url_must_use_asyncpg(cls, value: str) -> str:
+        """async 드라이버 URL인지 기동 시점에 확인한다.
+
+        str로만 받으면 `postgresql://`(드라이버 생략 = 동기 psycopg2)나
+        `postgresql+psycopg2://`가 설정 로드를 통과하고, 엔진이 만들어지거나 첫 쿼리가
+        나가는 순간에야 알아보기 어려운 오류로 터진다. 앱·워커·Alembic이 모두 async
+        엔진을 쓰므로(DESIGN §2) 허용 스킴은 하나뿐이다.
+
+        오류 메시지에 URL 전체를 넣지 않는다 — 비밀번호가 들어 있다. 스킴만 보여 준다.
+        """
+        scheme, separator, _ = value.partition("://")
+        if not separator or scheme != ASYNC_DB_SCHEME:
+            raise ValueError(
+                f"DATABASE_URL은 async 드라이버 URL이어야 합니다: '{ASYNC_DB_SCHEME}://...' "
+                f"(받은 스킴: {scheme if separator else '없음'!r}). "
+                "'postgresql://'·'postgresql+psycopg2://'는 동기 드라이버라 쓸 수 없습니다."
+            )
+        return value
 
     @field_validator("schedule_timezone")
     @classmethod
@@ -76,18 +123,6 @@ class Settings(BaseSettings):
             # OSError: 키가 디렉터리를 가리킬 때(`Asia`) 플랫폼에 따라 나온다.
             raise ValueError(f"알 수 없는 타임존: {value!r} (예: Asia/Seoul, UTC)") from exc
         return value
-
-    # dead-letter — 요약 실패가 이 횟수 이상이면 park(재시도 제외) (DESIGN §5)
-    deadletter_max_attempts: int = Field(default=3, gt=0)
-
-    # 이메일 / 다이제스트
-    email_provider: Literal["fake"] = "fake"  # 실 SES는 미구현 (DESIGN §8)
-    seed_user_email: str = "me@example.com"  # 0단계 "내 메일" 수신자 — .env에서 덮어쓴다
-    digest_top_n: int = Field(default=5, gt=0)  # 점수 상위 N건만 담음 (DESIGN §5)
-    # 후보 기간(일) — 이보다 오래된 글은 다이제스트 후보에서 제외 (DESIGN §5 적용 정책 4)
-    digest_candidate_days: int = Field(default=7, gt=0)
-    # 점수 전략 — jaccard(토큰 겹침) | embedding(관심사↔콘텐츠 임베딩 코사인, V3)
-    scoring_strategy: Literal["jaccard", "embedding"] = "jaccard"
 
 
 @lru_cache

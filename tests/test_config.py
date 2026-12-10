@@ -40,6 +40,48 @@ def test_unknown_choice_is_rejected(field, value):
         _settings(**{field: value})
 
 
+# --- DB URL 드라이버 -----------------------------------------------------------
+
+
+def test_asyncpg_database_url_is_accepted():
+    url = "postgresql+asyncpg://lede:lede@localhost:5433/lede"
+    assert _settings(database_url=url).database_url == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://lede:lede@localhost:5433/lede",  # 드라이버 생략 = 동기 psycopg2
+        "postgresql+psycopg2://lede:lede@localhost:5433/lede",
+        "postgres://lede:lede@localhost:5433/lede",  # 호스팅 서비스가 흔히 주는 형태
+        "sqlite+aiosqlite:///lede.db",  # async지만 Postgres가 아니다 (JSONB·pgvector 사용)
+        "localhost:5433/lede",  # 스킴 없음
+        "",
+    ],
+)
+def test_non_asyncpg_database_url_is_rejected(url):
+    # 예전엔 통과하고, async 엔진이 만들어지거나 첫 쿼리가 나갈 때에야 터졌다
+    with pytest.raises(ValidationError) as exc:
+        _settings(database_url=url)
+    error = exc.value.errors()[0]
+    assert error["loc"] == ("database_url",)
+    # 무엇으로 고쳐야 하는지 메시지에 드러나야 한다
+    assert "postgresql+asyncpg://" in error["msg"]
+
+
+def test_database_url_error_message_does_not_leak_password():
+    with pytest.raises(ValidationError) as exc:
+        _settings(database_url="postgresql://lede:s3cret@localhost:5433/lede")
+    assert "s3cret" not in exc.value.errors()[0]["msg"]
+
+
+def test_database_url_from_environment_is_validated(monkeypatch):
+    # 실제 주입 경로는 환경변수다 (Alembic도 Settings를 거쳐 이 값을 읽는다)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://lede:lede@localhost:5433/lede")
+    with pytest.raises(ValidationError):
+        _settings()
+
+
 # --- 스케줄 타임존 -------------------------------------------------------------
 
 
