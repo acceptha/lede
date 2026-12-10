@@ -43,11 +43,15 @@ async def summarize_pending_contents(
     session: AsyncSession,
     provider: LLMProvider,
     *,
-    chars_per_min: int = 500,
+    chars_per_min: int,
+    deadletter_max_attempts: int,
     max_chars: int | None = None,
     batch_limit: int | None = None,
-    deadletter_max_attempts: int = 3,
 ) -> SummarizeResult:
+    """chars_per_min·deadletter_max_attempts에는 기본값을 두지 않는다 — 값의 출처는
+    설정(app/config.py) 하나다. max_chars·batch_limit의 None은 설정값의 복사본이 아니라
+    "제한 없음"이라는 뜻이라 남겨 둔다.
+    """
     repo = SummaryRepository(session)
     dead_letters = SqlDeadLetterRepository(session)
     result = SummarizeResult()

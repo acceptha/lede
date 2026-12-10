@@ -84,7 +84,7 @@ async def test_scoring_selection_and_sent_status_persisted(db_session, verify_se
     repo = DigestRepository(db_session)
     interests = await repo.get_interest_keywords(user_id=uid)
     since = datetime.now(UTC) - timedelta(days=7)
-    candidates = await repo.select_scoring_candidates(since=since)
+    candidates = await repo.select_keyword_candidates(since=since)
     selections = score_and_select(candidates=candidates, interests=interests, top_n=5)
 
     ids = [s.content_id for s in selections]
@@ -93,9 +93,7 @@ async def test_scoring_selection_and_sent_status_persisted(db_session, verify_se
     assert len(selections) == 1  # 미겹침 콘텐츠는 제외
 
     digest = await repo.create(user_id=uid, digest_date=date(2026, 1, 1))
-    await repo.add_items(
-        digest_id=digest.id, selections=[(s.content_id, s.score) for s in selections]
-    )
+    await repo.add_items(digest_id=digest.id, selections=selections)
     await db_session.commit()
 
     # 발송 처리 → 같은 날 다이제스트는 sent로 조회 (재발송 방지의 근거).

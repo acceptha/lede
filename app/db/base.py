@@ -1,29 +1,12 @@
-"""async SQLAlchemy 베이스 — DeclarativeBase + 엔진/세션 팩토리.
+"""ORM 선언 베이스 — DeclarativeBase 하나만 둔다.
 
-DB는 async 드라이버(asyncpg)로만 접근한다 (DESIGN §2).
-엔진 생성은 lazy라 import 시점에 실제 연결하지 않는다.
+여기에 엔진이나 설정을 두지 않는 이유: Alembic(env.py)과 테스트는 테이블 정의
+(Base.metadata)만 필요하다. 엔진이 같은 모듈에 있으면 metadata만 읽으려 해도
+Settings를 로드하고 엔진 객체까지 만들게 된다. 연결에 관한 것은 app/db/session.py에 있다.
 """
 
-from sqlalchemy.ext.asyncio import (
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
 from sqlalchemy.orm import DeclarativeBase
-
-from app.config import get_settings
-
-settings = get_settings()
 
 
 class Base(DeclarativeBase):
     """모든 ORM 모델의 베이스. Alembic은 이 metadata를 대상으로 마이그레이션을 생성한다."""
-
-
-engine = create_async_engine(settings.database_url, future=True)
-
-SessionFactory = async_sessionmaker(
-    engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-)

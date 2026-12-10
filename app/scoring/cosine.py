@@ -6,6 +6,8 @@ Jaccard는 정확 토큰 매칭이라 `AI`≠`인공지능`이면 0. 코사인�
 
 import math
 
+from app.scoring.service import EmbeddedCandidate, Selection, ranking_key
+
 
 def mean_vector(vectors: list[list[float]]) -> list[float]:
     """벡터들의 평균(centroid). 여러 관심사 키워드 임베딩을 하나의 관심 벡터로."""
@@ -29,14 +31,23 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 
 def rank_by_cosine(
     query: list[float],
-    candidates: list[tuple[int, list[float]]],
+    candidates: list[EmbeddedCandidate],
     *,
-    top_n: int = 0,
-) -> list[tuple[int, float]]:
-    """(content_id, vector) 후보를 query와의 코사인 유사도 내림차순 정렬.
+    top_n: int,
+) -> list[Selection]:
+    """후보를 query와의 코사인 유사도 내림차순으로 정렬해 상위 top_n건을 고른다.
 
-    top_n>0이면 상위 N건. Jaccard의 top-N 선정과 같은 형태로 전략 교체가 쉽다.
+    Jaccard 경로(score_and_select)와 같은 타입을 돌려주고 같은 동점 규칙을 쓴다
+    (동점은 published_at 최신순, DESIGN §5 적용 정책 2). 실수 점수라 동점이 드물어 보여도,
+    같은 글이 두 소스에 실리거나 임베딩이 같은 값으로 채워지면 실제로 생긴다.
+    하한선이 없다는 점은 Jaccard와 다르다(DESIGN §5 "알려진 한계").
     """
-    scored = [(cid, cosine_similarity(query, vec)) for cid, vec in candidates]
-    scored.sort(key=lambda cs: cs[1], reverse=True)
-    return scored[:top_n] if top_n > 0 else scored
+    scored = [
+        (candidate, cosine_similarity(query, candidate.embedding)) for candidate in candidates
+    ]
+    scored.sort(
+        key=lambda cs: ranking_key(
+            score=cs[1], published_at=cs[0].published_at, content_id=cs[0].content_id
+        )
+    )
+    return [Selection(content_id=c.content_id, score=s) for c, s in scored[:top_n]]

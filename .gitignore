@@ -18,6 +18,9 @@ venv/
 # 개인 메모 (커밋 대상 아님)
 기획에서 선택한 이유.txt
 
+# 로컬 도구 출력물 (커밋 대상 아님)
+Claude outputs/
+
 # OS / editor
 .DS_Store
 .idea/

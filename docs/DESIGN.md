@@ -5,6 +5,7 @@
 > 개정: v1.2 (2026-07) — 소스 3곳 채택(§11), 임베딩 점수 전략(V3 일부) 반영(§5·§10)
 > 개정: v1.3 (2026-10-20) — 구현 현행화: `dead_letters`·`summaries.embedding` 스키마 추가(§5), 성공 기준 달성 표시(§9), 이메일 발송은 Fake만 구현임을 명시(§4·§7·§8), 미해결 질문 정리(§11)
 > 개정: v1.4 (2026-12-10) — 코드 리뷰 반영: 수집 재시도를 소스 단위로(§5), LLM 오류를 일시/영구로 구분(§5), 요약 건별 커밋(§5), 후보 기간·URL 중복 차단(§5·§7), 다이제스트 날짜를 스케줄 타임존 기준으로(§5), compose에 migrate 단계 추가(§8)
+> 개정: v1.5 (2026-12-10) — 구조 리뷰 반영: 다이제스트(선정·발송)를 별도 잡으로 분리해 재시도 횟수를 따로 둠(§5), `digest_items (digest_id, content_id)`·`sources.source_url` UNIQUE(§5), 점수 동점의 결정론적 처리(§5)
 > 상태: APPROVED
 > 모드: Builder (백엔드 포트폴리오)
 > 참조 기획서: [PROJECT_PLAN.md](./PROJECT_PLAN.md)
@@ -119,13 +120,13 @@ Redis                    작업 대기열 + 캐시                         ← �
 | 테이블 | 핵심 컬럼 | 메커니즘 |
 |--------|----------|----------|
 | `users` | id, email, nickname, created_at | MVP는 seed 1명. 비밀번호/인증은 V2 |
-| `sources` | id, source_name, source_url, source_type | RSS URL 등록 |
+| `sources` | id, source_name, **source_url**, source_type | RSS URL 등록. `source_url` UNIQUE → 같은 피드의 중복 등록 차단. seed는 `ON CONFLICT`로 멱등(여러 번 돌려도 1행) |
 | `contents` | id, source_id, title, content, **original_url**, published_at, **content_hash**, collected_at | `content_hash` UNIQUE로 본문이 같은 글 차단 + 요약 캐시 키. `original_url`(정규화된 URL) UNIQUE로 주소가 같은 글 차단. `collected_at`은 발행일 없는 글의 후보 기간 판정용 |
 | `summaries` | id, content_id, summary, keywords, reading_time, **embedding** | 본문 해시 기준 캐싱 → 같은 글 재요약 금지. **keywords는 JSONB 배열**(정규화된 canonical 태그, 필요 시 GIN 인덱스). **embedding은 `vector(1024)`**(bge-m3 기준, V3) — NULL이면 `embed_pending` 대상. 모델 교체로 차원이 바뀌면 마이그레이션 필요 |
 | `user_interests` | id, user_id, keyword | 점수 계산 입력. **등록 시 키워드 정규화 함수 적용** (아래 적용 정책 참고) |
 | `user_events` | id, user_id, content_id, event_type(view/click/save), created_at | V4 추천 엔진용 데이터 적재 (MVP는 쌓기만) |
 | `digests` | id, user_id, **digest_date**, status, sent_at | 하루 한 통 발송 단위. **(user_id, digest_date) UNIQUE = 발송 idempotency의 실체** |
-| `digest_items` | id, digest_id, content_id, **score** | 그날 다이제스트에 담긴 글 + 선정 당시 점수 스냅샷 → 점수 함수 품질 회고·V3/V4 개선의 측정 데이터 |
+| `digest_items` | id, digest_id, content_id, **score** | 그날 다이제스트에 담긴 글 + 선정 당시 점수 스냅샷 → 점수 함수 품질 회고·V3/V4 개선의 측정 데이터. **(digest_id, content_id) UNIQUE** → 한 다이제스트에 같은 글은 한 번만. `content_id` 인덱스는 후보 조회용 |
 | `dead_letters` | id, job_type, content_id, error, **attempts**, created_at, updated_at | 실패 처리의 실체(아래 "실패 처리"). **(job_type, content_id) UNIQUE** → 대상당 1행 upsert, attempts 누적. `attempts >= DEADLETTER_MAX_ATTEMPTS`(기본 3)이면 재처리 대상에서 제외(park) |
 
 > **v1.1 변경:** 기존 `notifications(id, user_id, content_id, send_type, status)`를 `digests` + `digest_items`로 교체.
@@ -141,15 +142,18 @@ Redis                    작업 대기열 + 캐시                         ← �
 - `content_hash` 캐싱으로 동일 콘텐츠 재요약 0회
 
 ### 실패 처리 (확정 — 신규)
-- **재시도/백오프:** LLM·SES·RSS 호출은 지수 백오프로 재시도. 재시도 단위는 경로마다 다르다 — LLM 429와 발송 실패는 **잡 단위**(Arq `Retry`), RSS는 **소스 단위**(잡 안에서)
+- **재시도/백오프:** LLM·SES·RSS 호출은 지수 백오프로 재시도. 재시도 단위는 경로마다 다르다 — LLM 429는 **`run_pipeline` 잡 단위**, 발송 실패는 **다이제스트 잡 단위**(둘 다 Arq `Retry`, 시도 횟수는 잡마다 따로), RSS는 **소스 단위**(잡 안에서)
+  - **잡은 둘로 나눈다 (v1.5)** — 스케줄러는 `run_pipeline` 하나만 건다. `run_pipeline`은 수집 → 요약 → (임베딩)까지 하고, 끝나면 `build_and_send_digest`(선정·발송)를 **별도 잡으로** 큐에 넣는다. 한 잡 안에서 발송까지 부르면 (1) 발송 실패의 재시도가 잡 전체를 다시 돌려 피드를 또 긁고 요약 배치(LLM 호출 최대 `SUMMARIZE_BATCH_LIMIT`건)를 또 돌리며, (2) 요약이 429로 시도 횟수를 쓴 날엔 발송이 재시도할 횟수가 남지 않는다 — 아래 RSS를 소스 단위로 옮긴 것과 같은 이유다. 요약이 재시도 중일 때는 다이제스트 잡을 걸지 않고, 요약이 끝났을 때(마지막 시도의 429 포함) 건다. 다이제스트 날짜는 스케줄러 → `run_pipeline` → 다이제스트 잡으로 같은 값이 그대로 전달된다.
+  - **다이제스트 잡의 id는 날짜에서 나온다 (v1.5)** — `digest:<digest_date>`. Arq는 같은 id의 잡이 대기·실행 중이면 새로 넣지 않으므로, `run_pipeline`이 다시 돌아도 큐에는 하나만 남는다. 중복 발송을 막는 실체는 여전히 `digests` UNIQUE이고, 이 id는 그 앞단의 정리다. Arq는 결과가 남아 있는 id도 거절하므로(기본 1시간), 이 잡은 결과를 Redis에 남기지 않게 등록한다 — 끝난 뒤 같은 날짜를 바로 다시 걸 수 있다. 발송 여부는 `digests` 테이블과 로그로 본다.
+  - **수집과 요약은 나누지 않는다 (v1.5)** — 요약의 429 재시도는 수집부터 다시 돈다. 수집은 멱등이고 LLM 비용이 없으며, 스스로 잡을 재시도시키지 않아 시도 횟수도 쓰지 않는다. 발송에서 문제였던 두 가지가 해당하지 않으므로 그대로 둔다.
   - **LLM 요약 경로엔 full jitter 적용** — 새 글 다수를 병렬로 요약하다 공유 rate limit(429)에 걸리면 작업들이 동시에 실패→동시에 재시도하며 thundering herd가 발생한다. 대기 시간을 `random(0, base × 2**attempt)`로 무작위화(full jitter)해 재시도 파도를 흩뿌린다. (Arq `Retry(defer=...)`에 이 값을 실어 보냄)
   - **RSS는 소스 단위로 재시도 (v1.4)** — 한 소스가 실패했다고 잡 전체를 재시도하면 멀쩡한 소스를 다시 긁고, 뒤 단계(요약·발송)가 밀리며, 잡의 재시도 횟수를 수집이 다 써서 요약 쪽 429 재시도 여유가 사라진다. 그래서 실패한 소스만 `COLLECT_MAX_TRIES`(기본 3)회까지 다시 시도하고, 끝내 실패하면 로그와 결과 요약(`failed`)에 남긴 채 다음 단계로 진행한다.
   - **RSS·이메일 발송엔 jitter 미적용 (의도된 생략)** — RSS는 피드마다 호스트가 달라 한 대상에 몰리지 않고, 발송은 하루 1통(단일 유저)이라 herd가 없다. 불필요한 무작위화를 피하는 분별이지 누락이 아니다. → 두 경로는 결정론적 지수 백오프 그대로. (발송 경로의 백오프는 `EmailError` 기준으로 구현돼 있고, 실제 sender는 현재 Fake — SES 연결 시 그대로 적용된다.)
 - **dead-letter:** N회 실패한 작업은 `dead_letters` 테이블에 기록하고 파이프라인은 계속 진행 (한 건 실패가 전체를 막지 않음). park된 글은 `DELETE /dead-letters/{id}`로 풀 수 있다
-- **LLM 오류 분류 (v1.4):** "다시 하면 될 일인가"로 나눈다. **영구 오류**(잘못된 구조화 출력, 4xx)만 dead-letter에 쌓는다. **일시 장애**(연결 실패·타임아웃·5xx)는 글 탓이 아니므로 쌓지 않고 다음 실행으로 미룬다 — 구분하지 않으면 공급자가 며칠 죽은 것만으로 밀린 글이 전부 park되어 영구 제외된다. 일시 장애가 3회 연속되면 공급자가 내려간 것으로 보고 그 실행의 요약을 접는다(남은 글마다 타임아웃을 기다리지 않음). **429**는 잡 단위 full jitter 재시도이고, 마지막 시도에서도 429면 잡을 실패시키지 않고 이미 요약된 글로 다이제스트까지 진행한다
+- **LLM 오류 분류 (v1.4):** "다시 하면 될 일인가"로 나눈다. **영구 오류**(잘못된 구조화 출력, 4xx)만 dead-letter에 쌓는다. **일시 장애**(연결 실패·타임아웃·5xx)는 글 탓이 아니므로 쌓지 않고 다음 실행으로 미룬다 — 구분하지 않으면 공급자가 며칠 죽은 것만으로 밀린 글이 전부 park되어 영구 제외된다. 일시 장애가 3회 연속되면 공급자가 내려간 것으로 보고 그 실행의 요약을 접는다(남은 글마다 타임아웃을 기다리지 않음). **429**는 `run_pipeline` 잡 단위 full jitter 재시도이고, 마지막 시도에서도 429면 잡을 실패시키지 않고 이미 요약된 글로 다이제스트 잡을 건다
 - **요약은 건별 커밋 (v1.4):** LLM 호출은 느리고 비용이 든다. 한 건 끝날 때마다 커밋해, 도중에 프로세스가 죽거나 잡 타임아웃에 걸려도 끝난 요약은 남는다(재요약 0회 유지). 한 실행의 요약 건수는 `SUMMARIZE_BATCH_LIMIT`(기본 50)으로 제한하고 남은 글은 다음 실행이 이어서 처리한다
 - **idempotency:** 파이프라인 재실행해도 (1) 요약은 `content_hash`로, (2) 발송은 `digests`의 (user_id, digest_date) 유니크 제약으로 중복 방지
-- **다이제스트 날짜 (v1.4):** `digest_date`는 서버 시계가 아니라 **스케줄 타임존(`SCHEDULE_TIMEZONE`) 기준**이다. 컨테이너 시계는 UTC라, KST 08:00 실행 시 UTC 날짜를 쓰면 하루 밀린다. 스케줄러가 enqueue 시점에 날짜를 확정해 잡 인자로 넘기므로, 재시도가 자정을 넘겨도 같은 날짜의 다이제스트로 처리된다
+- **다이제스트 날짜 (v1.4):** `digest_date`는 서버 시계가 아니라 **스케줄 타임존(`SCHEDULE_TIMEZONE`) 기준**이다. 컨테이너 시계는 UTC라, KST 08:00 실행 시 UTC 날짜를 쓰면 하루 밀린다. 스케줄러가 enqueue 시점에 날짜를 확정해 잡 인자로 넘기고 `run_pipeline`이 그 값을 다이제스트 잡에 그대로 넘기므로, 어느 잡의 재시도가 자정을 넘겨도 같은 날짜의 다이제스트로 처리된다
 
 ### 관심도 점수 함수 (확정 — 키워드 겹침)
 
@@ -186,6 +190,8 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 2. **선정 정책: 절대 threshold 대신 top-N** — 관심사 5개 × 콘텐츠 키워드 4~5개 수준의 작은 집합에서
    Jaccard 값은 0, 0.11, 0.25처럼 이산적이다. 절대 기준("0.3 이상")은 발송 분량이 날마다 널뛴다.
    **`score > 0` 중 상위 N건(기본 N=5), 동점은 `published_at` 최신순**으로 확정. 해당 글이 0건인 날은 발송 스킵.
+   점수와 `published_at`까지 같으면 **콘텐츠 id 오름차순**으로 정한다 — 같은 입력이면 실행할 때마다 같은 순서가 나와야 한다(v1.5).
+   임베딩 전략(코사인) 경로에도 같은 동점 처리(`published_at` 최신순 → id 오름차순)를 적용한다.
    선정된 점수는 `digest_items.score`에 스냅샷으로 기록한다.
 3. **관찰 트리거 (전환 조건 명시)** — 관심사가 많은 유저일수록 분모(합집합)가 커져 점수가 전반적으로
    깎이는 현상이 *측정되면*, 위 표의 Tversky 지수에서 α=0, β=1로 둔 비대칭형 `|A∩B|/|B|`

@@ -90,6 +90,18 @@ def test_tiebreak_missing_published_at_loses_top_n_slot():
     assert [s.content_id for s in selections] == [2]
 
 
+@pytest.mark.parametrize("order", [[0, 1, 2], [2, 1, 0], [1, 2, 0]])
+def test_full_tie_falls_back_to_content_id(order):
+    # 점수도 발행 시각도 같으면 content_id 오름차순. 이 마지막 기준이 없으면 순서가
+    # 입력 순서(=DB가 돌려준 순서)에 맡겨져 top-N 경계에서 잘리는 글이 실행마다 달라진다
+    when = datetime(2026, 6, 1, tzinfo=UTC)
+    pool = [Candidate(cid, ["python"], when) for cid in (7, 3, 5)]
+    selections = score_and_select(
+        candidates=[pool[i] for i in order], interests={"python"}, top_n=2
+    )
+    assert [s.content_id for s in selections] == [3, 5]
+
+
 def test_empty_interests_returns_nothing():
     selections = score_and_select(
         candidates=[Candidate(1, ["python"], None)], interests=set(), top_n=5

@@ -9,7 +9,8 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from sqlalchemy import func, select
 
-from app.collect.pipeline import collect_all_sources
+from app.collect.pipeline import CollectSummary, collect_all_sources
+from app.collect.repository import SourceFeed, list_source_feeds
 from app.collect.rss import FeedFetchError
 from app.db.models import (
     EMBEDDING_DIM,
@@ -23,15 +24,19 @@ from app.db.models import (
     UserInterest,
 )
 from app.deadletter.repository import SqlDeadLetterRepository
-from app.digest.pipeline import build_and_send
+from app.digest.pipeline import DigestResult, build_and_send
 from app.email.sender import EmailError
 from app.email.senders.fake import FakeEmailSender
-from app.embedding.pipeline import embed_pending_summaries
+from app.embedding.pipeline import EmbedResult, embed_pending_summaries
 from app.embedding.provider import EmbeddingError
 from app.embedding.providers.fake import FakeEmbeddingProvider
 from app.llm.provider import LLMError, LLMRateLimitError, LLMTransientError
 from app.llm.schema import LLMSummary
-from app.summarize.pipeline import TRANSIENT_ABORT_AFTER, summarize_pending_contents
+from app.summarize.pipeline import (
+    TRANSIENT_ABORT_AFTER,
+    SummarizeResult,
+    summarize_pending_contents,
+)
 from tests.integration.test_db_embedding import _vec
 
 pytestmark = pytest.mark.integration
@@ -126,6 +131,27 @@ class FailingSender:
         raise EmailError("smtp down")
 
 
+# --- 본체 호출 헬퍼 ----------------------------------------------------------
+# 본체 함수에는 기본값이 없다(값의 출처는 설정 하나). 테스트가 쓰는 값은 여기 한 곳에
+# 적어 두고, 그 값 자체를 시험하는 테스트만 덮어쓴다.
+
+
+async def _summarize(session, provider, **overrides) -> SummarizeResult:
+    params: dict = dict(chars_per_min=500, deadletter_max_attempts=3)
+    params.update(overrides)
+    return await summarize_pending_contents(session, provider, **params)
+
+
+async def _no_sleep(seconds: float) -> None:
+    return None
+
+
+async def _collect(session, fetch, **overrides) -> CollectSummary:
+    params: dict = dict(max_tries=3, sleep=_no_sleep)
+    params.update(overrides)
+    return await collect_all_sources(session, fetch=fetch, **params)
+
+
 # --- 요약: 건별 커밋 ---------------------------------------------------------
 
 
@@ -135,12 +161,12 @@ async def test_summaries_survive_a_crash_later_in_the_batch(db_session):
     crashing = ScriptedProvider(["ok", "ok", RuntimeError("worker killed")])
 
     with pytest.raises(RuntimeError):
-        await summarize_pending_contents(db_session, crashing)
+        await _summarize(db_session, crashing)
     await db_session.rollback()  # 죽은 프로세스의 미커밋분은 사라진다
     assert await _count(db_session, Summary) == 2
 
     rerun = ScriptedProvider([])
-    result = await summarize_pending_contents(db_session, rerun)
+    result = await _summarize(db_session, rerun)
     assert rerun.call_count == 1  # 남은 1건만 LLM 호출
     assert result.summarized == 1
     assert await _count(db_session, Summary) == 3
@@ -148,19 +174,19 @@ async def test_summaries_survive_a_crash_later_in_the_batch(db_session):
 
 async def test_rerun_makes_zero_llm_calls(db_session):
     await _seed_contents(db_session, 2)
-    await summarize_pending_contents(db_session, ScriptedProvider([]))
+    await _summarize(db_session, ScriptedProvider([]))
 
     again = ScriptedProvider([])
-    result = await summarize_pending_contents(db_session, again)
+    result = await _summarize(db_session, again)
     assert again.call_count == 0
     assert result.summarized == 0
 
 
 async def test_batch_limit_bounds_one_run_and_next_run_continues(db_session):
     await _seed_contents(db_session, 5)
-    first = await summarize_pending_contents(db_session, ScriptedProvider([]), batch_limit=2)
+    first = await _summarize(db_session, ScriptedProvider([]), batch_limit=2)
     assert first.summarized == 2
-    second = await summarize_pending_contents(db_session, ScriptedProvider([]), batch_limit=10)
+    second = await _summarize(db_session, ScriptedProvider([]), batch_limit=10)
     assert second.summarized == 3
 
 
@@ -178,7 +204,7 @@ async def test_permanent_error_is_dead_lettered_and_others_continue(db_session, 
     bad = LLMError("invalid structured output")
     provider = ScriptedProvider(["ok", bad, "ok", bad])
 
-    result = await summarize_pending_contents(db_session, provider)
+    result = await _summarize(db_session, provider)
 
     assert (result.summarized, result.failed) == (2, 2)  # 한 건 실패가 나머지를 막지 않음
     # 다른 커넥션에서 읽는다 — flush만 된 행은 여기서 안 보인다
@@ -199,11 +225,11 @@ async def test_repeated_permanent_error_parks_content(db_session):
     await _seed_contents(db_session, 1)
     for _ in range(2):
         provider = ScriptedProvider([LLMError("bad")])
-        await summarize_pending_contents(db_session, provider, deadletter_max_attempts=2)
+        await _summarize(db_session, provider, deadletter_max_attempts=2)
         assert provider.call_count == 1
 
     parked = ScriptedProvider([])
-    result = await summarize_pending_contents(db_session, parked, deadletter_max_attempts=2)
+    result = await _summarize(db_session, parked, deadletter_max_attempts=2)
     assert parked.call_count == 0
     assert result.summarized == 0
 
@@ -212,11 +238,9 @@ async def test_deleting_dead_letter_unparks_content_for_next_run(db_session, ver
     """park된 글의 dead-letter를 지우면(DELETE /dead-letters/{id}) 다음 실행이 다시 시도한다."""
     ids = await _seed_contents(db_session, 1)
     for _ in range(2):
-        await summarize_pending_contents(
-            db_session, ScriptedProvider([LLMError("bad")]), deadletter_max_attempts=2
-        )
+        await _summarize(db_session, ScriptedProvider([LLMError("bad")]), deadletter_max_attempts=2)
     parked = ScriptedProvider([])
-    await summarize_pending_contents(db_session, parked, deadletter_max_attempts=2)
+    await _summarize(db_session, parked, deadletter_max_attempts=2)
     assert parked.call_count == 0  # 전제: 지금은 park 상태
 
     dead_letters = SqlDeadLetterRepository(db_session)
@@ -227,7 +251,7 @@ async def test_deleting_dead_letter_unparks_content_for_next_run(db_session, ver
     assert await _count(verify_session, DeadLetter) == 0
 
     retried = ScriptedProvider([])
-    result = await summarize_pending_contents(db_session, retried, deadletter_max_attempts=2)
+    result = await _summarize(db_session, retried, deadletter_max_attempts=2)
     assert retried.call_count == 1  # 풀린 글을 다시 LLM에 보낸다
     assert result.summarized == 1
     assert set(await verify_session.scalars(select(Summary.content_id))) == {ids[0]}
@@ -241,7 +265,7 @@ async def test_provider_outage_does_not_fill_dead_letters(db_session):
     await _seed_contents(db_session, 6)
     down = ScriptedProvider([LLMTransientError("connection refused")] * 6)
 
-    result = await summarize_pending_contents(db_session, down)
+    result = await _summarize(db_session, down)
 
     assert down.call_count == TRANSIENT_ABORT_AFTER  # 남은 글마다 타임아웃을 기다리지 않음
     assert result.deferred == 6
@@ -249,14 +273,14 @@ async def test_provider_outage_does_not_fill_dead_letters(db_session):
     assert await _count(db_session, DeadLetter) == 0
 
     # 공급자가 돌아오면 전부 정상 처리된다
-    recovered = await summarize_pending_contents(db_session, ScriptedProvider([]))
+    recovered = await _summarize(db_session, ScriptedProvider([]))
     assert recovered.summarized == 6
 
 
 async def test_single_transient_blip_only_defers_that_content(db_session):
     await _seed_contents(db_session, 3)
     provider = ScriptedProvider(["ok", LLMTransientError("timeout"), "ok"])
-    result = await summarize_pending_contents(db_session, provider)
+    result = await _summarize(db_session, provider)
     assert (result.summarized, result.deferred, result.failed) == (2, 1, 0)
 
 
@@ -270,7 +294,7 @@ async def test_success_resets_consecutive_transient_counter(db_session):
     blip = LLMTransientError("timeout")
     provider = ScriptedProvider([blip, blip, "ok", blip, blip, "ok"])
 
-    result = await summarize_pending_contents(db_session, provider)
+    result = await _summarize(db_session, provider)
 
     assert provider.call_count == 6  # 중단 없이 끝까지 돈다
     assert (result.summarized, result.deferred, result.failed) == (2, 4, 0)
@@ -283,7 +307,7 @@ async def test_permanent_error_also_resets_consecutive_transient_counter(db_sess
     blip = LLMTransientError("timeout")
     provider = ScriptedProvider([blip, blip, LLMError("bad output"), blip, blip, "ok"])
 
-    result = await summarize_pending_contents(db_session, provider)
+    result = await _summarize(db_session, provider)
 
     assert provider.call_count == 6
     assert (result.summarized, result.deferred, result.failed) == (1, 4, 1)
@@ -293,7 +317,7 @@ async def test_rate_limit_stops_batch_and_keeps_progress(db_session):
     await _seed_contents(db_session, 3)
     provider = ScriptedProvider(["ok", LLMRateLimitError("429")])
 
-    result = await summarize_pending_contents(db_session, provider)
+    result = await _summarize(db_session, provider)
 
     assert result.rate_limited is True  # 잡이 이 신호를 보고 full jitter로 재시도
     assert provider.call_count == 2  # 429 이후로는 더 부르지 않음
@@ -329,9 +353,9 @@ async def test_one_dead_source_does_not_block_others(db_session):
     async def sleep(seconds: float) -> None:
         slept.append(seconds)
 
-    summary = await collect_all_sources(db_session, fetch=fetch, max_tries=3, sleep=sleep)
+    summary = await _collect(db_session, fetch, max_tries=3, sleep=sleep)
 
-    assert summary == {"sources": 1, "new": 2, "duplicate": 0, "failed": 1}
+    assert summary == CollectSummary(sources=1, new=2, duplicate=0, failed=1)
     assert calls.count("http://dead/feed") == 3  # 죽은 소스만 재시도
     assert calls.count("http://ok/feed") == 1  # 멀쩡한 소스는 한 번만
     assert slept == [2.0, 4.0]  # 결정론적 지수 백오프(jitter 없음)
@@ -349,11 +373,60 @@ async def test_source_recovers_within_retries(db_session):
             raise FeedFetchError("timeout")
         return FEED
 
-    async def sleep(seconds: float) -> None:
-        return None
+    summary = await _collect(db_session, fetch)
+    assert (summary.sources, summary.failed, summary.new) == (1, 0, 2)
 
-    summary = await collect_all_sources(db_session, fetch=fetch, sleep=sleep)
-    assert (summary["sources"], summary["failed"], summary["new"]) == (1, 0, 2)
+
+async def test_max_tries_bounds_attempts_per_source(db_session):
+    """시도 횟수는 넘겨받은 max_tries 그대로다 — 본체에 숨은 기본값이 없다."""
+    await _seed_source(db_session, "http://dead/feed")
+    await db_session.commit()
+    attempts = 0
+
+    async def fetch(url: str) -> bytes:
+        nonlocal attempts
+        attempts += 1
+        raise FeedFetchError("403")
+
+    summary = await _collect(db_session, fetch, max_tries=1)
+
+    assert attempts == 1
+    assert summary == CollectSummary(sources=0, new=0, duplicate=0, failed=1)
+
+
+async def test_sources_are_collected_in_id_order(db_session):
+    """소스는 id 순으로 수집된다 — 같은 글이 두 소스에 있으면 먼저 등록된 소스의 글이 된다.
+
+    ORDER BY가 없으면 Postgres는 순서를 약속하지 않는다. 그러면 URL·해시 충돌에서
+    어느 소스가 이기는지(=contents.source_id)가 실행마다 달라질 수 있다.
+    행을 UPDATE하면 물리적 위치가 뒤로 밀려, ORDER BY 없는 조회는 보통 그 행을 나중에
+    돌려준다 — 그 상황을 일부러 만든다.
+    """
+    first = await _seed_source(db_session, "http://first/feed")
+    second = await _seed_source(db_session, "http://second/feed")
+    third = await _seed_source(db_session, "http://third/feed")
+    await db_session.commit()
+    await db_session.execute(
+        Source.__table__.update().where(Source.id == first).values(source_name="renamed")
+    )
+    await db_session.commit()
+    order: list[str] = []
+
+    async def fetch(url: str) -> bytes:
+        order.append(url)
+        return FEED  # 세 소스가 같은 글을 싣는다
+
+    assert await list_source_feeds(db_session) == [
+        SourceFeed(source_id=first, feed_url="http://first/feed"),
+        SourceFeed(source_id=second, feed_url="http://second/feed"),
+        SourceFeed(source_id=third, feed_url="http://third/feed"),
+    ]
+    summary = await _collect(db_session, fetch)
+
+    assert order == ["http://first/feed", "http://second/feed", "http://third/feed"]
+    assert summary == CollectSummary(sources=3, new=2, duplicate=4, failed=0)
+    owners = set(await db_session.scalars(select(Content.source_id)))
+    assert owners == {first}  # 충돌은 먼저 등록된 소스가 이긴다
 
 
 async def test_earlier_source_is_committed_when_later_source_crashes(db_session, verify_session):
@@ -372,7 +445,7 @@ async def test_earlier_source_is_committed_when_later_source_crashes(db_session,
         return FEED
 
     with pytest.raises(RuntimeError):
-        await collect_all_sources(db_session, fetch=fetch)
+        await _collect(db_session, fetch)
 
     # 롤백하기 전에, 다른 커넥션에서 보이는지로 판정한다
     urls = set(await verify_session.scalars(select(Content.original_url)))
@@ -386,10 +459,10 @@ async def test_collect_rerun_is_idempotent_and_stores_normalized_url(db_session)
     async def fetch(url: str) -> bytes:
         return FEED
 
-    await collect_all_sources(db_session, fetch=fetch)
-    second = await collect_all_sources(db_session, fetch=fetch)
+    await _collect(db_session, fetch)
+    second = await _collect(db_session, fetch)
 
-    assert (second["new"], second["duplicate"]) == (0, 2)
+    assert (second.new, second.duplicate) == (0, 2)
     urls = set(await db_session.scalars(select(Content.original_url)))
     assert urls == {"https://e.com/a", "https://e.com/b"}  # 추적 쿼리 제거
 
@@ -406,10 +479,10 @@ async def test_edited_article_with_same_url_is_not_collected_again(db_session):
     async def second(url: str) -> bytes:
         return edited
 
-    await collect_all_sources(db_session, fetch=first)
-    summary = await collect_all_sources(db_session, fetch=second)
+    await _collect(db_session, first)
+    summary = await _collect(db_session, second)
 
-    assert (summary["new"], summary["duplicate"]) == (0, 2)
+    assert (summary.new, summary.duplicate) == (0, 2)
     assert await _count(db_session, Content) == 2
 
 
@@ -433,10 +506,10 @@ async def test_failed_embedding_batch_is_skipped_and_retried_next_run(db_session
 
     provider = FlakyEmbedder()
     result = await embed_pending_summaries(db_session, provider, batch_size=1)
-    assert result == {"embedded": 2, "failed_batches": 1}
+    assert result == EmbedResult(embedded=2, failed_batches=1)
 
     healed = await embed_pending_summaries(db_session, provider, batch_size=1)
-    assert healed == {"embedded": 1, "failed_batches": 0}  # NULL로 남은 1건만 다시
+    assert healed == EmbedResult(embedded=1, failed_batches=0)  # NULL로 남은 1건만 다시
 
 
 async def test_wrong_dimension_vectors_are_not_written(db_session):
@@ -449,14 +522,22 @@ async def test_wrong_dimension_vectors_are_not_written(db_session):
             return [[0.1] * 8 for _ in texts]
 
     result = await embed_pending_summaries(db_session, WrongDim())
-    assert result == {"embedded": 0, "failed_batches": 1}
+    assert result == EmbedResult(embedded=0, failed_batches=1)
 
 
 # --- 다이제스트: 선정 · 발송 멱등성 ------------------------------------------
 
 
-async def _send(session, sender, **overrides) -> dict:
-    params = dict(sender=sender, user_email=EMAIL, digest_date=TODAY, now=NOW)
+async def _send(session, sender, **overrides) -> DigestResult:
+    params: dict = dict(
+        sender=sender,
+        user_email=EMAIL,
+        digest_date=TODAY,
+        now=NOW,
+        strategy="jaccard",
+        top_n=5,
+        candidate_days=7,
+    )
     params.update(overrides)
     return await build_and_send(session, **params)
 
@@ -474,8 +555,8 @@ async def test_digest_sent_once_even_if_job_reruns(db_session):
     first = await _send(db_session, sender)
     second = await _send(db_session, sender)
 
-    assert first["status"] == "sent" and first["items"] == 1
-    assert second["status"] == "already_sent"
+    assert (first.status, first.items) == ("sent", 1)
+    assert second == DigestResult(status="already_sent", digest_id=first.digest_id)
     assert len(sender.sent) == 1  # 중복 발송 0회
     assert sender.sent[0].subject.startswith("[lede] 2026-12-10")
     items = list(await db_session.scalars(select(DigestItem.content_id)))
@@ -498,7 +579,7 @@ async def test_send_failure_keeps_digest_and_retry_sends_same_items(db_session):
     sender = FakeEmailSender()
     result = await _send(db_session, sender)
 
-    assert result == {"status": "sent", "digest_id": digest.id, "items": 1}
+    assert result == DigestResult(status="sent", digest_id=digest.id, items=1)
     assert await _count(db_session, Digest) == 1
     assert len(sender.sent) == 1
 
@@ -510,7 +591,7 @@ async def test_no_match_skips_digest(db_session):
 
     result = await _send(db_session, sender)
 
-    assert result == {"status": "skipped_no_items"}
+    assert result == DigestResult(status="skipped_no_items")
     assert sender.sent == []
     assert await _count(db_session, Digest) == 0
 
@@ -585,9 +666,9 @@ async def test_top_n_selection_order_and_score_snapshot(db_session, verify_sessi
     )
     await _seed_user(db_session, ["docker", "python"])
 
-    result = await _send(db_session, FakeEmailSender())  # top_n 기본값(5)을 그대로 쓴다
+    result = await _send(db_session, FakeEmailSender(), top_n=5)
 
-    assert result["items"] == 5
+    assert result.items == 5
     rows = (
         await verify_session.execute(
             select(DigestItem.content_id, DigestItem.score).order_by(DigestItem.id)
@@ -625,7 +706,7 @@ async def test_embedding_strategy_selects_by_cosine_and_sends_once(db_session, v
     first = await _send(db_session, sender, strategy="embedding", embedding_provider=embedder)
     second = await _send(db_session, sender, strategy="embedding", embedding_provider=embedder)
 
-    assert first["status"] == "sent" and first["items"] == 2
+    assert (first.status, first.items) == ("sent", 2)
     rows = (
         await verify_session.execute(
             select(DigestItem.content_id, DigestItem.score).order_by(DigestItem.id)
@@ -636,12 +717,138 @@ async def test_embedding_strategy_selects_by_cosine_and_sends_once(db_session, v
     # vector 컬럼은 float4라 0.9·0.1이 미세하게 달라진다 → 근사 비교
     assert [r.score for r in rows] == pytest.approx([0.9 / (0.82**0.5), 0.0], abs=1e-6)
 
-    assert second == {"status": "already_sent", "digest_id": first["digest_id"]}
+    assert second == DigestResult(status="already_sent", digest_id=first.digest_id)
     assert len(sender.sent) == 1  # 중복 발송 0회
     assert embedder.call_count == 1  # 재실행은 다시 고르지 않는다 → 관심사 임베딩도 안 부른다
     assert await _count(verify_session, Digest) == 1
 
 
+class DownEmbedder:
+    """관심사 임베딩이 실패하는 provider (공급자 장애)."""
+
+    def __init__(self) -> None:
+        self.call_count = 0
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        self.call_count += 1
+        raise EmbeddingError("ollama down")
+
+
+async def test_interest_embedding_failure_raises_and_leaves_nothing_then_retry_sends(
+    db_session, verify_session
+):
+    """관심사 임베딩이 실패하면 EmbeddingError가 올라가고, 재시도가 그날 다이제스트를 보낸다.
+
+    본체가 이 오류를 삼키거나 "글 없음"으로 바꾸면 그날 다이제스트는 재시도 없이 사라진다.
+    올려 보내야 잡(app/worker.py)이 결정론적 백오프로 재시도한다. 실패 시점엔 아직 아무것도
+    만들지 않았으므로 DB에 남는 것이 없어야 한다 — 반쯤 만든 다이제스트가 남으면 재시도가
+    "이미 있음"으로 보고 빈 메일을 보낼 수 있다.
+    """
+    content = await _seed_summarized(db_session, keywords=["스포츠"], key="c", published_at=NOW)
+    await _set_embedding(db_session, content, _vec(1.0, 0.0))
+    await _seed_user(db_session, ["docker"])
+    sender = FakeEmailSender()
+    down = DownEmbedder()
+
+    with pytest.raises(EmbeddingError):
+        await _send(db_session, sender, strategy="embedding", embedding_provider=down)
+    await db_session.rollback()
+
+    assert down.call_count == 1
+    assert sender.sent == []
+    assert await _count(verify_session, Digest) == 0
+    assert await _count(verify_session, DigestItem) == 0
+
+    # 공급자가 돌아온 뒤의 재시도 — 같은 날짜로 처음부터 다시 고르고 발송한다
+    healthy = FakeEmbeddingProvider(mapping={"docker": _vec(1.0, 0.0)}, dim=EMBEDDING_DIM)
+    result = await _send(db_session, sender, strategy="embedding", embedding_provider=healthy)
+
+    assert (result.status, result.items) == ("sent", 1)
+    assert len(sender.sent) == 1
+    assert list(await verify_session.scalars(select(DigestItem.content_id))) == [content]
+
+
+async def test_embedding_failure_does_not_affect_already_built_digest(db_session):
+    """이미 만들어 둔 다이제스트의 발송 재시도는 임베딩을 다시 부르지 않는다.
+
+    발송 실패 뒤의 재시도 시점에 임베딩 공급자가 죽어 있어도 발송은 된다 — 선정은 끝났다.
+    """
+    content = await _seed_summarized(db_session, keywords=["스포츠"], key="c", published_at=NOW)
+    await _set_embedding(db_session, content, _vec(1.0, 0.0))
+    await _seed_user(db_session, ["docker"])
+    healthy = FakeEmbeddingProvider(mapping={"docker": _vec(1.0, 0.0)}, dim=EMBEDDING_DIM)
+    with pytest.raises(EmailError):
+        await _send(db_session, FailingSender(), strategy="embedding", embedding_provider=healthy)
+    await db_session.rollback()
+
+    down = DownEmbedder()
+    sender = FakeEmailSender()
+    result = await _send(db_session, sender, strategy="embedding", embedding_provider=down)
+
+    assert (result.status, result.items) == ("sent", 1)
+    assert down.call_count == 0
+    assert len(sender.sent) == 1
+
+
+async def test_embedding_strategy_breaks_ties_by_newest_then_cuts_at_top_n(
+    db_session, verify_session
+):
+    """코사인 점수가 같으면 published_at 최신순, 그래도 같으면 id 순 (DESIGN §5 적용 정책 2).
+
+    같은 벡터 다섯 건 + 점수가 낮은 한 건에서 top_n=3. 시드 순서를 기대 순서와 다르게 두고,
+    한 건은 UPDATE로 물리적 위치를 뒤로 민다 — 삽입 순서나 DB가 돌려준 순서가 우연히
+    정답이 되지 않게.
+    """
+    hour = timedelta(hours=1)
+    same = _vec(1.0, 0.0)
+    old = await _seed_summarized(db_session, keywords=[], key="old", published_at=NOW - 30 * hour)
+    twin_a = await _seed_summarized(db_session, keywords=[], key="ta", published_at=NOW - 5 * hour)
+    undated = await _seed_summarized(db_session, keywords=[], key="u", published_at=None)
+    await _set_collected_at(db_session, undated, NOW)
+    newest = await _seed_summarized(db_session, keywords=[], key="new", published_at=NOW - hour)
+    twin_b = await _seed_summarized(db_session, keywords=[], key="tb", published_at=NOW - 5 * hour)
+    lower = await _seed_summarized(db_session, keywords=[], key="low", published_at=NOW)
+    for content_id in (twin_b, old, undated, newest, twin_a):
+        await _set_embedding(db_session, content_id, same)
+    await _set_embedding(db_session, lower, _vec(0.5, 0.5))  # 가장 최신이지만 점수가 낮다
+    await _seed_user(db_session, ["docker"])
+    embedder = FakeEmbeddingProvider(mapping={"docker": same}, dim=EMBEDDING_DIM)
+
+    await _send(
+        db_session, FakeEmailSender(), strategy="embedding", embedding_provider=embedder, top_n=3
+    )
+
+    picked = list(
+        await verify_session.scalars(select(DigestItem.content_id).order_by(DigestItem.id))
+    )
+    # 최신 → 발행 시각이 같은 둘은 id가 작은 쪽. 더 오래된 글·발행일 없는 글·저점수 글은 잘린다
+    assert picked == [newest, twin_a, twin_b]
+    assert twin_a < twin_b
+
+
+async def test_jaccard_full_tie_is_cut_by_content_id(db_session, verify_session):
+    """점수·발행 시각이 모두 같은 글들의 top-N 경계는 id 순으로 정해진다(실행마다 같다)."""
+    ids = [
+        await _seed_summarized(db_session, keywords=["docker"], key=f"t{i}", published_at=NOW)
+        for i in range(4)
+    ]
+    # 첫 글의 행을 UPDATE해 물리적 위치를 뒤로 민다 → ORDER BY 없는 조회라면 맨 뒤에 온다
+    await db_session.execute(
+        Summary.__table__.update().where(Summary.content_id == ids[0]).values(reading_time=9)
+    )
+    await db_session.execute(
+        Content.__table__.update().where(Content.id == ids[0]).values(title="수정된 제목")
+    )
+    await _seed_user(db_session, ["docker"])
+
+    await _send(db_session, FakeEmailSender(), top_n=2)
+
+    picked = list(
+        await verify_session.scalars(select(DigestItem.content_id).order_by(DigestItem.id))
+    )
+    assert picked == ids[:2]
+
+
 async def test_missing_seed_user_is_reported_not_raised(db_session):
     result = await _send(db_session, FakeEmailSender())
-    assert result == {"status": "no_seed_user"}
+    assert result == DigestResult(status="no_seed_user")
