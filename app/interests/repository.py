@@ -1,7 +1,8 @@
 """관심사 저장/조회 — MVP 단일 seed 유저 대상.
 
-키워드는 router에서 정규화(규칙6)된 채로 들어온다. 등록은 (user_id, keyword) UNIQUE +
-ON CONFLICT로 idempotent. Protocol로 추상화해 API 테스트는 FakeRepo를 주입한다.
+키워드는 router에서 정규화(DESIGN §5 적용 정책 1)된 채로 들어온다.
+등록은 (user_id, keyword) UNIQUE + ON CONFLICT로 idempotent.
+Protocol로 추상화해 API 테스트는 FakeRepo를 주입한다.
 """
 
 from typing import Protocol
@@ -12,6 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db.models import User, UserInterest
+
+
+class SeedUserMissingError(LookupError):
+    """seed 유저가 DB에 없음 — 부트스트랩(`python -m app.seed`)이 아직 안 돌았다."""
 
 
 class InterestRepository(Protocol):
@@ -28,7 +33,7 @@ class SqlInterestRepository:
         email = get_settings().seed_user_email
         uid = await self._session.scalar(select(User.id).where(User.email == email))
         if uid is None:
-            raise LookupError(f"seed user 없음: {email} (`python -m app.seed` 실행)")
+            raise SeedUserMissingError(f"seed user 없음: {email} (`python -m app.seed` 실행)")
         return uid
 
     async def add(self, keywords: list[str]) -> None:

@@ -4,10 +4,12 @@
 API는 가벼운 CRUD(관심사 등록·조회)와 헬스 체크를 담당.
 """
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.deadletter.router import router as deadletter_router
+from app.interests.repository import SeedUserMissingError
 from app.interests.router import router as interests_router
 from app.logging_config import setup_logging
 
@@ -21,6 +23,12 @@ app = FastAPI(
 
 app.include_router(interests_router)
 app.include_router(deadletter_router)
+
+
+@app.exception_handler(SeedUserMissingError)
+async def seed_user_missing(request: Request, exc: SeedUserMissingError) -> JSONResponse:
+    """seed 유저가 아직 없으면 500(원인 불명) 대신 503 + 원인으로 응답한다."""
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 @app.get("/health")
