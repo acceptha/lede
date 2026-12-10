@@ -1,6 +1,7 @@
 """APScheduler — worker 컨테이너 내 별도 프로세스 (DESIGN §2 '알람시계').
 
 정해진 시각에 run_pipeline 잡을 Redis(Arq) 큐에 등록만 한다. 실제 실행은 워커가 한다.
+스케줄러가 거는 잡은 이것 하나다 — 다이제스트 잡은 run_pipeline이 끝나면서 건다(app/worker.py).
 무거운 일을 직접 하지 않으므로 가볍고, 운영 시 Arq cron으로 흡수 가능.
 """
 

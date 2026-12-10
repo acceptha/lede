@@ -73,7 +73,8 @@ async def test_enqueued_job_matches_worker_signature():
     # bind가 통과하면 개수·이름이 맞는 것이고, 넘긴 값은 digest_date 자리에 들어가야 한다.
     bound = inspect.signature(worker.run_pipeline).bind({}, *args, **kwargs)
     assert bound.arguments["digest_date"] == "2026-12-10"
-    # 워커는 이 문자열을 date.fromisoformat으로 읽는다(build_and_send_digest)
+    # run_pipeline은 이 문자열을 그대로 다이제스트 잡에 넘기고(tests/test_worker.py),
+    # 그 잡이 date.fromisoformat으로 읽는다(build_and_send_digest)
     assert date.fromisoformat(bound.arguments["digest_date"]) == date(2026, 12, 10)
 
 

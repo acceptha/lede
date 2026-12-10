@@ -32,7 +32,7 @@ flowchart TD
     WORKER --> COLLECT["collect_feeds<br/>RSS 수집 · content_hash 중복차단"]
     COLLECT --> SUMM["summarize_pending<br/>LLM 요약 · 캐싱"]
     SUMM --> EMBED["embed_pending<br/>임베딩 · pgvector"]
-    EMBED --> DIGEST["build_and_send_digest<br/>점수(Jaccard·코사인) → 이메일"]
+    EMBED -->|"별도 잡으로 enqueue<br/>(재시도 횟수 분리)"| DIGEST["build_and_send_digest<br/>점수(Jaccard·코사인) → 이메일"]
 
     COLLECT --> PG[("PostgreSQL<br/>+ pgvector")]
     SUMM --> PG
@@ -80,7 +80,7 @@ docker compose up -d --build  # postgres + redis + migrate(1회) + app + worker(
 - **idempotency를 DB 제약으로** — `contents.content_hash` UNIQUE = 요약 캐시 키, `contents.original_url`(정규화) UNIQUE = 수정된 글 재수집 방지, `digests(user_id, digest_date)` UNIQUE = 발송 1회. `INSERT ... ON CONFLICT`로 재실행 안전.
 - **점수 함수 = Jaccard** — 최근 7일 후보의 `score>0` 중 top-N(기본 5), 동점은 `published_at` 최신순. 관심사·키워드는 **동일 정규화 함수**(소문자+별칭)로 같은 공간에. (한계·근거는 DESIGN §5)
 - **실패 처리** — LLM 재시도엔 **full jitter**(thundering herd 방지), RSS·이메일 발송엔 **결정론적 백오프**(의도적 구분). RSS는 실패한 소스만 다시 시도. LLM 오류는 일시 장애(다음 실행으로 미룸)와 영구 오류(**dead-letter**, N회 초과 시 park)를 구분. 요약은 건별 커밋.
-- **잡은 얇게, 본체는 따로** — `app/worker.py`의 잡은 의존성을 꺼내 본체를 부르고 결과를 Arq 재시도로 옮기기만 한다. 본체(`app/*/pipeline.py`)는 세션과 provider를 인자로 받아 Arq 없이 실 DB로 테스트한다.
+- **잡은 얇게, 본체는 따로** — `app/worker.py`의 잡은 의존성을 꺼내 본체를 부르고 결과를 Arq 재시도로 옮기기만 한다. 다이제스트(선정·발송)는 `run_pipeline`이 끝나면서 거는 별도 잡이라, 발송 실패의 재시도가 수집·요약을 다시 돌리지 않는다. 본체(`app/*/pipeline.py`)는 세션과 provider를 인자로 받아 Arq 없이 실 DB로 테스트한다.
 - **관측** — Flower 대신 **구조화 JSON 로그 + 작업 결과/dead-letter 테이블**.
 
 ---

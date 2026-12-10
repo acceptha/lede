@@ -14,10 +14,20 @@ Arq가 결과를 직렬화해 Redis에 저장하고 로그에도 그대로 실�
 본체를 분리해 둔 이유는 테스트다. 본체는 세션과 provider를 인자로 받으므로 Arq 없이
 실 DB + 가짜 provider로 검증할 수 있다(tests/integration/test_pipeline_jobs.py).
 
+잡 구조 (DESIGN §5 "실패 처리"):
+- run_pipeline: 수집 → 요약 → (임베딩). 끝나면 build_and_send_digest를 **별도 잡으로**
+  큐에 넣는다.
+- build_and_send_digest: 선정 + 발송. 자기 재시도 횟수(job_try)를 따로 가진다.
+발송을 같은 잡 안에서 부르면 발송 실패의 재시도가 수집·요약까지 다시 돌리고(LLM 호출
+최대 SUMMARIZE_BATCH_LIMIT건), 요약이 429로 시도 횟수를 쓴 날엔 발송이 재시도할
+횟수가 남지 않는다.
+
 재시도 정책 (DESIGN §5):
 - 수집: 소스별 결정론적 백오프. 본체 안에서 처리하고 잡을 재시도하지 않는다.
-- 요약: 429면 잡 단위 full jitter 재시도. 마지막 시도면 포기하고 다음 단계로 넘어간다.
-- 발송: 실패하면 잡 단위 결정론적 백오프 재시도.
+- 요약: 429면 run_pipeline 잡 단위 full jitter 재시도. 마지막 시도면 포기하고 다음
+  단계로 넘어간다. 이 재시도는 수집도 다시 돌린다 — 의도적으로 나누지 않았다
+  (run_pipeline의 주석 참고).
+- 발송: 실패하면 다이제스트 잡 단위 결정론적 백오프 재시도.
 - 관심사 임베딩(embedding 전략의 선정 단계): 발송과 같은 결정론적 백오프. 하루 한 번
   유저 한 명분이라 herd가 없다. 재시도하지 않으면 그날 다이제스트가 조용히 사라진다.
 """
@@ -26,14 +36,14 @@ import logging
 from datetime import UTC, date, datetime
 
 import httpx
-from arq import Retry
+from arq import Retry, func
 from arq.connections import RedisSettings
 
 from app.clock import today_in
 from app.collect.pipeline import collect_all_sources
 from app.collect.rss import DEFAULT_TIMEOUT, fetch_feed
 from app.config import Settings, get_settings
-from app.db.session import SessionFactory
+from app.db.session import SessionFactory, dispose_engine
 from app.digest.pipeline import build_and_send
 from app.email.factory import get_email_sender
 from app.email.sender import EmailError
@@ -48,7 +58,8 @@ from app.summarize.pipeline import summarize_pending_contents
 
 logger = logging.getLogger("lede.worker")
 
-# 잡 최대 시도 횟수 (Arq max_tries). 요약 429·발송 실패·관심사 임베딩 실패의 재시도 한도.
+# 잡 최대 시도 횟수 (Arq max_tries). 잡마다 따로 센다 — run_pipeline은 요약 429에,
+# build_and_send_digest는 발송 실패·관심사 임베딩 실패에 쓴다.
 MAX_TRIES = 4
 
 
@@ -113,8 +124,11 @@ async def embed_pending(ctx: dict) -> dict:
 async def build_and_send_digest(ctx: dict, digest_date: str | None = None) -> dict:
     """다이제스트를 만들어 seed 유저에게 발송한다.
 
-    digest_date(ISO 날짜)는 스케줄러가 넣어 준다. 없으면(수동 실행) 스케줄 타임존의
-    오늘.
+    run_pipeline이 끝나면서 큐에 넣는 별도 잡이다 — 재시도 횟수를 따로 가지므로 발송
+    실패가 수집·요약을 다시 돌리지 않는다.
+
+    digest_date(ISO 날짜)는 스케줄러가 확정한 값을 run_pipeline이 그대로 넘겨 준다.
+    없으면(이 잡을 직접 건 수동 실행) 스케줄 타임존의 오늘.
 
     발송 실패(EmailError)와 관심사 임베딩 실패(EmbeddingError)는 결정론적 백오프로
     재시도한다. 둘 다 "다시 하면 될 일"이다 — 삼키면 그날 다이제스트가 기록 없이 사라진다
@@ -145,14 +159,45 @@ async def build_and_send_digest(ctx: dict, digest_date: str | None = None) -> di
     return result.as_dict()
 
 
-async def run_pipeline(ctx: dict, digest_date: str | None = None) -> dict:
-    """스케줄러가 매일 거는 오케스트레이터: 수집 → 요약 → 임베딩 → 다이제스트.
+def digest_job_id(digest_date: str) -> str:
+    """다이제스트 잡의 Arq job id — 날짜에서 정해지는 값이라 같은 날짜는 같은 id다.
 
-    모든 단계가 멱등이라 잡이 재시도되어 처음부터 다시 돌아도 중복이 생기지 않는다.
-    digest_date는 잡 인자라 재시도해도 같은 값이다 — 재시도가 자정을 넘겨도
-    다이제스트 날짜가 바뀌지 않는다.
+    중복 발송을 막는 실체는 digests의 (user_id, digest_date) UNIQUE다(DESIGN §5). 이 id는
+    그 앞단에서 "같은 날짜의 잡이 큐에 두 개 쌓이는 것"을 막는다 — run_pipeline이 워커
+    재시작으로 다시 돌거나 수동으로 한 번 더 걸려도, 다이제스트 잡이 아직 대기·재시도
+    중이면 enqueue_job이 None을 돌려주고 큐에는 하나만 남는다.
+
+    Arq 0.28 동작(arq/connections.py ArqRedis.enqueue_job): 같은 id의 잡 키
+    (arq:job:<id>, 대기·실행·재시도 중) **또는 결과 키**(arq:result:<id>)가 있으면 넣지
+    않고 None을 돌려준다. 결과는 기본 1시간(keep_result=3600) 남으므로, 그대로 두면 잡이
+    끝난 뒤 1시간 동안 같은 날짜를 다시 걸 수 없다 — 최종 실패한 뒤 원인을 고치고 다시
+    돌리는 정당한 재실행까지 막힌다. 그래서 다이제스트 잡은 결과를 Redis에 남기지 않도록
+    등록한다(아래 DIGEST_JOB, keep_result=0): 잡이 끝나면 id가 바로 풀린다.
     """
-    strategy = _settings(ctx).scoring_strategy
+    return f"digest:{digest_date}"
+
+
+async def run_pipeline(ctx: dict, digest_date: str | None = None) -> dict:
+    """스케줄러가 매일 거는 진입 잡: 수집 → 요약 → 임베딩, 끝나면 다이제스트 잡을 큐에 넣는다.
+
+    다이제스트(선정·발송)는 여기서 부르지 않고 별도 잡으로 넘긴다. 같은 잡 안에서 부르면
+    발송 실패의 재시도가 이 잡 전체를 다시 돌려 피드를 또 긁고 요약 배치를 또 돌리며,
+    요약이 429로 시도 횟수를 쓴 날엔 발송이 재시도할 횟수가 없다(모듈 docstring).
+
+    수집과 요약은 나누지 않았다. 요약의 429 재시도는 수집부터 다시 돌지만, 수집은
+    (1) 멱등이고(URL·content_hash UNIQUE) LLM 비용이 없으며, (2) 스스로 Retry를 내지
+    않아 이 잡의 시도 횟수를 쓰지 않는다 — 발송에서 문제였던 두 가지가 모두 해당하지
+    않는다. 나누면 잡과 큐 등록 지점만 하나 더 늘어난다.
+
+    요약 단계가 Retry를 올리면 아래 enqueue까지 가지 않는다(예외가 먼저 빠져나간다).
+    마지막 시도의 429는 Retry가 아니라 결과로 돌아오므로, 이미 요약된 글로 다이제스트
+    잡이 걸린다(DESIGN §5).
+
+    digest_date는 잡 인자라 재시도해도 같은 값이고, 그 값을 그대로 다이제스트 잡에
+    넘긴다 — 재시도가 자정을 넘겨도 다이제스트 날짜가 바뀌지 않는다.
+    """
+    settings = _settings(ctx)
+    strategy = settings.scoring_strategy
     collected = await collect_feeds(ctx)
     summarized = await summarize_pending(ctx)
     # 임베딩은 그것을 쓰는 전략일 때만 만든다. jaccard인데도 돌리면 쓰지 않을 벡터를
@@ -163,12 +208,19 @@ async def run_pipeline(ctx: dict, digest_date: str | None = None) -> dict:
         embedded = await embed_pending(ctx)
     else:
         embedded = {"skipped": f"scoring_strategy={strategy}"}
-    digested = await build_and_send_digest(ctx, digest_date)
+
+    # 날짜 없이 걸린 수동 실행도 여기서 날짜를 확정해 넘긴다. 다이제스트 잡이 재시도
+    # 도중 자정을 넘겨도 같은 날짜로 남고, job id도 날짜에서 나오기 때문이다.
+    target = digest_date or today_in(settings.schedule_timezone).isoformat()
+    job_id = digest_job_id(target)
+    job = await ctx["redis"].enqueue_job(DIGEST_JOB.name, target, _job_id=job_id)
     result = {
         "collect": collected,
         "summarize": summarized,
         "embed": embedded,
-        "digest": digested,
+        # enqueued=False: 같은 날짜의 다이제스트 잡이 이미 큐에 있다(대기·재시도 중).
+        # 그 잡이 실행될 때 이번 실행이 요약한 글까지 후보로 본다.
+        "digest": {"job_id": job_id, "digest_date": target, "enqueued": job is not None},
     }
     logger.info("pipeline_done", extra={"event": "pipeline_done", **result})
     return result
@@ -188,11 +240,23 @@ async def startup(ctx: dict) -> None:
 
 
 async def shutdown(ctx: dict) -> None:
-    """startup에서 연 HTTP 커넥션들을 닫는다. provider는 aclose가 있는 것만."""
+    """startup에서 연 HTTP 커넥션들을 닫고 DB 풀을 비운다. provider는 aclose가 있는 것만."""
     for key in ("http_client", "llm_provider", "embedding_provider"):
         aclose = getattr(ctx.get(key), "aclose", None)
         if aclose is not None:
             await aclose()
+    # DB 연결은 이벤트 루프가 살아 있는 동안 닫는다(app/db/session.py dispose_engine).
+    await dispose_engine()
+
+
+# 다이제스트 잡 등록. keep_result=0: 결과를 Redis에 남기지 않는다 — 날짜로 정한 job id가
+# 잡이 끝나는 즉시 풀리게 하려는 것이다(digest_job_id 주석). 결과를 잃는 것은 아니다:
+# 발송 여부는 digests 테이블(status·sent_at)에, 실패는 워커 로그에 남는다(DESIGN §2
+# "모니터링은 구조화 로깅 + 작업 결과 테이블").
+# 예외 하나: 워커가 실행 도중 죽기를 반복해 시도 횟수를 넘긴 경우에는 Arq가 워커 기본
+# 보관 시간(1시간)으로 실패 결과를 남긴다(arq/worker.py finish_failed_job). 그 1시간은
+# 같은 날짜를 run_pipeline으로 다시 걸 수 없고, build_and_send_digest를 직접 걸면 된다.
+DIGEST_JOB = func(build_and_send_digest, keep_result=0)
 
 
 class WorkerSettings:
@@ -203,7 +267,7 @@ class WorkerSettings:
         collect_feeds,
         summarize_pending,
         embed_pending,
-        build_and_send_digest,
+        DIGEST_JOB,
         run_pipeline,
     ]
     on_startup = startup
