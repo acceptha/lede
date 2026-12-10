@@ -24,7 +24,7 @@ async def summarize_content(
     title: str,
     body: str,
     provider: LLMProvider,
-    chars_per_min: int = 500,
+    chars_per_min: int,
     max_chars: int | None = None,
 ) -> SummaryData:
     """max_chars를 주면 LLM에는 앞부분만 보낸다(비용·컨텍스트 창 통제).

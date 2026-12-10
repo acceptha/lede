@@ -3,16 +3,21 @@
 - select_*_candidates: 요약이 있고, 아직 어떤 다이제스트에도 안 담겼고, 후보 기간 안의 글
 - get_by_date: 그날 다이제스트 존재 여부 ((user_id, digest_date) UNIQUE)
 - mark_sent: pending → sent 전이. 이미 sent면 다시 안 보낸다
+
+후보 조회는 Content.id 순으로 돌려준다. ORDER BY가 없으면 Postgres는 순서를 약속하지
+않는다 — 선정 쪽이 동점까지 정렬하긴 하지만(app/scoring/service.py ranking_key),
+같은 DB 상태에서 같은 목록이 나와야 로그·디버깅·테스트가 재현된다.
 """
 
 from datetime import date, datetime
+from typing import cast
 
 from sqlalchemy import ColumnElement, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Content, Digest, DigestItem, Summary, UserInterest
+from app.db.models import Content, Digest, DigestItem, Summary, User, UserInterest
 from app.digest.service import DigestItemView
-from app.scoring.service import Candidate
+from app.scoring.service import Candidate, EmbeddedCandidate, Selection
 
 
 def _is_candidate(since: datetime) -> ColumnElement[bool]:
@@ -31,34 +36,50 @@ class DigestRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def get_user_by_email(self, *, email: str) -> User | None:
+        return await self._session.scalar(select(User).where(User.email == email))
+
     async def get_interest_keywords(self, *, user_id: int) -> set[str]:
         rows = await self._session.scalars(
             select(UserInterest.keyword).where(UserInterest.user_id == user_id)
         )
         return set(rows)
 
-    async def select_scoring_candidates(self, *, since: datetime) -> list[Candidate]:
+    async def select_keyword_candidates(self, *, since: datetime) -> list[Candidate]:
         """Jaccard 전략용 후보 (content_id, keywords, published_at)."""
         stmt = (
             select(Content.id, Summary.keywords, Content.published_at)
             .join(Summary, Summary.content_id == Content.id)
             .where(_is_candidate(since))
+            .order_by(Content.id)
         )
         rows = (await self._session.execute(stmt)).all()
         return [
             Candidate(content_id=cid, keywords=kw or [], published_at=pa) for cid, kw, pa in rows
         ]
 
-    async def select_embedded_candidates(self, *, since: datetime) -> list[tuple[int, list[float]]]:
-        """코사인 전략용 후보 (content_id, embedding) — 임베딩이 있는 글만."""
+    async def select_embedded_candidates(self, *, since: datetime) -> list[EmbeddedCandidate]:
+        """코사인 전략용 후보 (content_id, embedding, published_at) — 임베딩이 있는 글만.
+
+        "임베딩이 있는"은 SQL의 IS NOT NULL 한 곳에서만 거른다. 파이썬에서 한 번 더 거르면
+        조건이 두 군데가 되어, 한쪽만 고쳐도 테스트가 통과한다.
+        """
         stmt = (
-            select(Content.id, Summary.embedding)
+            select(Content.id, Summary.embedding, Content.published_at)
             .join(Summary, Summary.content_id == Content.id)
             .where(_is_candidate(since))
             .where(Summary.embedding.is_not(None))
+            .order_by(Content.id)
         )
         rows = (await self._session.execute(stmt)).all()
-        return [(cid, list(emb)) for cid, emb in rows if emb is not None]
+        # cast는 거르는 것이 아니라 타입만 좁힌다 — 컬럼은 NULL 허용이라 타입이 Optional인데,
+        # 위 WHERE가 NULL 행을 이미 뺐다는 사실을 mypy는 모른다.
+        return [
+            EmbeddedCandidate(
+                content_id=cid, embedding=list(cast(list[float], emb)), published_at=pa
+            )
+            for cid, emb, pa in rows
+        ]
 
     async def get_by_date(self, *, user_id: int, digest_date: date) -> Digest | None:
         return await self._session.scalar(
@@ -71,10 +92,17 @@ class DigestRepository:
         await self._session.flush()  # digest.id 확보
         return digest
 
-    async def add_items(self, *, digest_id: int, selections: list[tuple[int, float]]) -> None:
-        """selections: (content_id, score). score는 선정 당시 점수 스냅샷으로 남는다."""
-        for content_id, score in selections:
-            self._session.add(DigestItem(digest_id=digest_id, content_id=content_id, score=score))
+    async def add_items(self, *, digest_id: int, selections: list[Selection]) -> None:
+        """선정 순서대로 담는다. score는 선정 당시 점수 스냅샷으로 남는다.
+
+        순서가 곧 메일에 실리는 순서다(load_item_views가 DigestItem.id 순으로 읽는다).
+        """
+        for selection in selections:
+            self._session.add(
+                DigestItem(
+                    digest_id=digest_id, content_id=selection.content_id, score=selection.score
+                )
+            )
 
     async def load_item_views(self, *, digest_id: int) -> list[DigestItemView]:
         stmt = (

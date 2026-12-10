@@ -83,6 +83,44 @@ async def test_select_embedded_candidates_excludes_null(db_session):
 
     since = datetime.now(UTC) - timedelta(days=7)
     candidates = await DigestRepository(db_session).select_embedded_candidates(since=since)
-    # 임베딩 있는 콘텐츠만 후보 (NULL은 제외)
+    # 임베딩 있는 콘텐츠만 후보 (NULL은 제외) — 거르는 곳은 SQL의 IS NOT NULL 하나다
     assert len(candidates) == 1
-    assert len(candidates[0][1]) == DIM  # (content_id, embedding)
+    assert len(candidates[0].embedding) == DIM
+    assert candidates[0].published_at is None  # 동점 처리에 쓰는 발행일도 함께 온다
+
+
+async def test_needs_embedding_is_ordered_by_id_and_limit_none_means_all(db_session):
+    """대상은 id 순으로 나온다. limit=None이면 전부, 숫자면 앞에서부터 그만큼.
+
+    첫 요약을 UPDATE해 물리적 위치를 뒤로 민다 — ORDER BY가 없으면 보통 맨 뒤로 간다.
+    """
+    ids = [await _seed_summary(db_session, hash_=f"o{i}") for i in range(3)]
+    await db_session.commit()
+    await db_session.execute(
+        Summary.__table__.update().where(Summary.id == ids[0]).values(reading_time=9)
+    )
+    await db_session.commit()
+    repo = EmbeddingRepository(db_session)
+
+    assert [r.id for r in await repo.select_needs_embedding()] == ids
+    assert [r.id for r in await repo.select_needs_embedding(limit=None)] == ids
+    assert [r.id for r in await repo.select_needs_embedding(limit=2)] == ids[:2]
+
+
+async def test_candidates_come_back_in_content_id_order(db_session):
+    from app.digest.repository import DigestRepository
+
+    sids = [await _seed_summary(db_session, hash_=f"c{i}") for i in range(3)]
+    repo = EmbeddingRepository(db_session)
+    for sid in reversed(sids):  # 뒤에서부터 채운다 → 행의 물리적 순서가 id 순과 달라진다
+        await repo.set_embedding(summary_id=sid, vector=_vec(1.0, 0.0))
+    await db_session.commit()
+    content_ids = list(await db_session.scalars(select(Content.id).order_by(Content.id)))
+
+    digest_repo = DigestRepository(db_session)
+    since = datetime.now(UTC) - timedelta(days=7)
+    embedded = await digest_repo.select_embedded_candidates(since=since)
+    keyword = await digest_repo.select_keyword_candidates(since=since)
+
+    assert [c.content_id for c in embedded] == content_ids
+    assert [c.content_id for c in keyword] == content_ids

@@ -9,6 +9,7 @@
 """
 
 import logging
+from dataclasses import asdict, dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,13 +23,22 @@ logger = logging.getLogger("lede.embedding")
 EMBED_BATCH = 16
 
 
+@dataclass(frozen=True, slots=True)
+class EmbedResult:
+    embedded: int  # 임베딩을 저장한 요약 수
+    failed_batches: int  # provider 실패·차원 불일치로 건너뛴 배치 수
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
 async def embed_pending_summaries(
     session: AsyncSession,
     provider: EmbeddingProvider,
     *,
     batch_size: int = EMBED_BATCH,
-) -> dict:
-    result = {"embedded": 0, "failed_batches": 0}
+) -> EmbedResult:
+    embedded = failed_batches = 0
     repo = EmbeddingRepository(session)
     rows = await repo.select_needs_embedding()
     await session.commit()  # 읽기 트랜잭션을 닫는다 — provider 대기 동안 열어두지 않음
@@ -38,7 +48,7 @@ async def embed_pending_summaries(
         try:
             vectors = await provider.embed([r.summary for r in batch])
         except EmbeddingError:
-            result["failed_batches"] += 1
+            failed_batches += 1
             continue
         if any(len(vector) != EMBEDDING_DIM for vector in vectors):
             logger.error(
@@ -49,10 +59,10 @@ async def embed_pending_summaries(
                     "got": sorted({len(v) for v in vectors}),
                 },
             )
-            result["failed_batches"] += 1
+            failed_batches += 1
             continue
         for row, vector in zip(batch, vectors, strict=True):
             await repo.set_embedding(summary_id=row.id, vector=vector)
         await session.commit()
-        result["embedded"] += len(batch)
-    return result
+        embedded += len(batch)
+    return EmbedResult(embedded=embedded, failed_batches=failed_batches)
