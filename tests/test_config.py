@@ -1,4 +1,10 @@
-"""설정 검증 단위 테스트 — 선택지 오타가 기동 시점에 드러나는지."""
+"""설정 검증 단위 테스트 — 잘못된 값이 기동 시점에 드러나는지.
+
+Settings는 값을 (1) 생성자 인자 (2) 환경변수 (3) .env 순으로 찾는다. 여기서는
+`_env_file=None`으로 .env를 끄고, 검사하는 필드는 항상 생성자 인자로 넘긴다 —
+인자가 환경변수보다 우선이라 개발자 PC의 설정과 무관하게 결과가 같다.
+기본값을 보는 테스트만 해당 환경변수를 지운 뒤 만든다.
+"""
 
 import pytest
 from pydantic import ValidationError
@@ -6,10 +12,18 @@ from pydantic import ValidationError
 from app.config import Settings
 
 
-def test_defaults_are_valid():
-    settings = Settings(_env_file=None)
+def _settings(**overrides) -> Settings:
+    return Settings(_env_file=None, **overrides)
+
+
+def test_defaults_are_valid(monkeypatch):
+    # 기본값은 생성자 인자로 줄 수 없으니, 환경변수가 끼어들지 못하게 지운다
+    for name in ("SCORING_STRATEGY", "LLM_PROVIDER", "SCHEDULE_TIMEZONE"):
+        monkeypatch.delenv(name, raising=False)
+    settings = _settings()
     assert settings.scoring_strategy == "jaccard"
     assert settings.llm_provider == "fake"
+    assert settings.schedule_timezone == "Asia/Seoul"
 
 
 @pytest.mark.parametrize(
@@ -23,4 +37,101 @@ def test_defaults_are_valid():
 )
 def test_unknown_choice_is_rejected(field, value):
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, **{field: value})
+        _settings(**{field: value})
+
+
+# --- 스케줄 타임존 -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("timezone", ["Asia/Seoul", "UTC", "America/New_York"])
+def test_known_timezone_is_accepted(timezone):
+    assert _settings(schedule_timezone=timezone).schedule_timezone == timezone
+
+
+@pytest.mark.parametrize(
+    "timezone",
+    [
+        "Asia/Seoull",  # 오타 — 예전엔 통과하고 스케줄러 기동·날짜 계산 때에야 터졌다
+        "KST",  # 흔히 쓰는 약어지만 IANA 이름이 아니다
+        "",
+        "../etc/passwd",  # 경로처럼 생긴 키
+    ],
+)
+def test_unknown_timezone_is_rejected(timezone):
+    with pytest.raises(ValidationError) as exc:
+        _settings(schedule_timezone=timezone)
+    # 어느 설정이 틀렸는지 오류에 드러나야 고칠 수 있다
+    assert exc.value.errors()[0]["loc"] == ("schedule_timezone",)
+
+
+def test_timezone_from_environment_is_validated(monkeypatch):
+    # 실제 주입 경로는 환경변수다 — 그 경로에서도 검증이 도는지
+    monkeypatch.setenv("SCHEDULE_TIMEZONE", "Asia/Seoull")
+    with pytest.raises(ValidationError):
+        _settings()
+
+
+# --- 숫자 설정의 경계 ----------------------------------------------------------
+# 각 필드의 "허용되는 가장자리"와 "바로 바깥"을 짝으로 고정한다. 제약을 실수로 풀거나
+# (gt=0 → ge=0) 좁히면 여기서 드러난다.
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("schedule_hour", 0),
+        ("schedule_hour", 23),
+        ("schedule_minute", 0),
+        ("schedule_minute", 59),
+        ("digest_top_n", 1),
+        ("digest_candidate_days", 1),
+        ("summarize_batch_limit", 1),
+        ("summarize_max_chars", 1),
+        ("collect_max_tries", 1),
+        ("deadletter_max_attempts", 1),
+        ("chars_per_min", 1),
+        ("ollama_num_ctx", 1),
+        ("ollama_num_gpu", 0),  # 0은 "CPU만"이라는 뜻이 있는 값 — 유일하게 0을 받는다
+        ("ollama_num_gpu", None),  # 비워 두면 Ollama가 정한다
+    ],
+)
+def test_numeric_boundary_is_accepted(field, value):
+    assert getattr(_settings(**{field: value}), field) == value
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("schedule_hour", -1),
+        ("schedule_hour", 24),  # 24시는 없다 — CronTrigger가 뜨는 시점이 아니라 여기서 막는다
+        ("schedule_minute", -1),
+        ("schedule_minute", 60),
+        ("digest_top_n", 0),  # 0건짜리 다이제스트는 "매일 발송 스킵"과 같다
+        ("digest_top_n", -1),
+        ("digest_candidate_days", 0),  # 후보 기간 0일 → 후보가 항상 비어 버린다
+        ("digest_candidate_days", -1),
+        ("summarize_batch_limit", 0),  # 0이면 요약이 영원히 한 건도 진행되지 않는다
+        ("summarize_batch_limit", -1),
+        ("summarize_max_chars", 0),
+        ("collect_max_tries", 0),  # 0회 시도 = 수집하지 않음
+        ("collect_max_tries", -1),
+        ("deadletter_max_attempts", 0),  # 0이면 실패 한 번 없이도 park 조건이 참이 된다
+        ("deadletter_max_attempts", -1),
+        ("chars_per_min", 0),  # 읽기 시간 계산의 분모
+        ("ollama_num_ctx", 0),
+        ("ollama_num_gpu", -1),
+    ],
+)
+def test_numeric_out_of_range_is_rejected(field, value):
+    with pytest.raises(ValidationError) as exc:
+        _settings(**{field: value})
+    assert exc.value.errors()[0]["loc"] == (field,)
+
+
+@pytest.mark.parametrize("field", ["schedule_hour", "digest_top_n", "summarize_batch_limit"])
+def test_non_integer_is_rejected(field):
+    # 환경변수는 전부 문자열로 들어온다. "8"은 8로 읽히지만 "8.5"·"eight"는 거부된다.
+    assert getattr(_settings(**{field: "8"}), field) == 8
+    for bad in ("8.5", "eight"):
+        with pytest.raises(ValidationError):
+            _settings(**{field: bad})
