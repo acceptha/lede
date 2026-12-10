@@ -1,5 +1,15 @@
-# `docker-compose up` 한 줄로 전체 스택 기동 (DESIGN §8 / 성공 기준 1).
-# app + worker + postgres + redis.
+# `docker compose up` 한 줄로 전체 스택 기동 (DESIGN §8 / 성공 기준 1).
+# 상시 서비스: app + worker + postgres + redis. migrate는 한 번 돌고 끝나는 초기화 단계.
+
+# app·worker·migrate가 공유하는 설정
+x-lede: &lede
+  build: .
+  env_file:
+    - .env
+  environment: &lede-env
+    # 컨테이너 내부 기준 접속값 (env_file의 값보다 우선)
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-lede}:${POSTGRES_PASSWORD:-lede}@postgres:5432/${POSTGRES_DB:-lede}
+    REDIS_URL: redis://redis:6379/0
 
 services:
   postgres:
@@ -30,46 +40,53 @@ services:
       timeout: 3s
       retries: 5
 
-  app:
-    build: .
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
-    env_file:
-      - .env
-    environment:
-      # 컨테이너 내부 기준 접속값 (env_file의 값보다 우선)
-      DATABASE_URL: postgresql+asyncpg://lede:lede@postgres:5432/lede
-      REDIS_URL: redis://redis:6379/0
-    ports:
-      - "8000:8000"
+  # 부트스트랩: 마이그레이션 + seed. 성공적으로 끝나야 app·worker가 뜬다.
+  # (예전에는 worker가 겸했는데, 그러면 app이 테이블이 생기기 전에 요청을 받을 수 있었다.)
+  migrate:
+    <<: *lede
+    command: sh -c "alembic upgrade head && python -m app.seed"
     depends_on:
       postgres:
         condition: service_healthy
+
+  app:
+    <<: *lede
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
   worker:
-    build: .
-    # 부트스트랩(마이그레이션+seed) → 스케줄러(별도 프로세스, 백그라운드) → arq(포그라운드)
+    <<: *lede
+    # 스케줄러와 arq를 같은 컨테이너에서 별도 프로세스로 띄운다 (DESIGN §2).
+    # 둘 중 하나라도 죽으면 컨테이너를 내려 restart 정책이 다시 올리게 한다.
+    # 스케줄러만 조용히 죽어 다이제스트가 끊기는 상황을 막기 위함.
     command:
-      - sh
+      - bash
       - -c
       - |
-        alembic upgrade head &&
-        python -m app.seed &&
-        (python -m app.scheduler &) &&
-        exec arq app.worker.WorkerSettings
-    env_file:
-      - .env
+        trap 'kill $(jobs -p) 2>/dev/null' TERM INT
+        python -m app.scheduler &
+        arq app.worker.WorkerSettings &
+        wait -n
+        echo "scheduler 또는 arq 프로세스가 종료됨 — 컨테이너를 내린다" >&2
+        kill $(jobs -p) 2>/dev/null
+        exit 1
     environment:
-      DATABASE_URL: postgresql+asyncpg://lede:lede@postgres:5432/lede
-      REDIS_URL: redis://redis:6379/0
+      <<: *lede-env
       # 컨테이너에서 host의 Ollama 접근 (host의 localhost:11434)
       OLLAMA_BASE_URL: http://host.docker.internal:11434
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    restart: unless-stopped
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 

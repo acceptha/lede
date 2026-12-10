@@ -16,9 +16,9 @@
 | 기둥 | 무엇을 / 어디서 |
 |------|----------------|
 | **비동기 파이프라인 설계** | API(FastAPI) / 워커(Arq) / 스케줄러(APScheduler)를 분리. 전 구간 `async`. `docker compose up` 한 줄로 재현 |
-| **실패 처리** | 재시도 백오프(LLM=full jitter / RSS·발송=결정론적, 의도적 구분), 실패 격리, **dead-letter retry-then-park**, 구조화 JSON 로깅 |
+| **실패 처리** | 재시도 백오프(LLM=full jitter / RSS·발송=결정론적, 의도적 구분), 소스·콘텐츠 단위 실패 격리, 일시 장애와 영구 오류 구분, **dead-letter retry-then-park**, 구조화 JSON 로깅 |
 | **비용 최적화** | LLM 추상화로 공급자 교체, `content_hash` 캐싱(재요약 0회), HTML 제거(토큰 절감), 읽기시간 직접 계산(LLM 미사용), 구조화 출력, 로컬 모델($0) |
-| **idempotency** | 파이프라인 전체 재실행 안전 — `content_hash` UNIQUE(재요약 0), `(user_id, digest_date)` UNIQUE(중복 발송 0) |
+| **idempotency** | 파이프라인 전체 재실행 안전 — `content_hash`·정규화 URL UNIQUE(재수집·재요약 0), 요약 건별 커밋(도중에 죽어도 재요약 0), `(user_id, digest_date)` UNIQUE(중복 발송 0) |
 
 ---
 
@@ -57,9 +57,10 @@ flowchart TD
 
 ```bash
 cp .env.example .env          # 필요 시 값 수정 (LLM_PROVIDER 등)
-docker compose up -d --build  # postgres + redis + app + worker(+scheduler) 일괄 기동
+docker compose up -d --build  # postgres + redis + migrate(1회) + app + worker(+scheduler)
 ```
-- worker 컨테이너가 기동 시 **마이그레이션(alembic) + seed**를 자동 수행하고, 스케줄러(별도 프로세스)와 Arq 워커를 띄웁니다.
+- `migrate` 단계가 **마이그레이션(alembic) + seed**를 먼저 수행하고, 성공하면 app과 worker가 뜹니다. worker 컨테이너는 스케줄러(별도 프로세스)와 Arq 워커를 함께 띄우며, 둘 중 하나가 죽으면 컨테이너가 재시작됩니다.
+- 수신자는 `.env`의 `SEED_USER_EMAIL`로 정합니다(기본값 `me@example.com`).
 - API: http://localhost:8000/docs (Swagger UI = 관리자 콘솔), 헬스: `/health`
 
 ### LLM 공급자 선택 (`.env`의 `LLM_PROVIDER`)
@@ -76,16 +77,17 @@ docker compose up -d --build  # postgres + redis + app + worker(+scheduler) 일�
 ## 핵심 설계 결정 (요약)
 
 - **LLM 추상화** — SDK는 `app/llm/providers/`에서만 import. 파이프라인은 `LLMProvider` 프로토콜만 안다. 그래서 Anthropic↔Ollama 전환이 **코드 0줄 수정**. 테스트는 항상 `FakeProvider` 주입.
-- **idempotency를 DB 제약으로** — `contents.content_hash` UNIQUE = 요약 캐시 키, `digests(user_id, digest_date)` UNIQUE = 발송 1회. `INSERT ... ON CONFLICT`로 재실행 안전.
-- **점수 함수 = Jaccard** — `score>0` 중 top-N(기본 5), 동점은 `published_at` 최신순. 관심사·키워드는 **동일 정규화 함수**(소문자+별칭)로 같은 공간에. (한계·근거는 DESIGN §5)
-- **실패 처리** — LLM 재시도엔 **full jitter**(thundering herd 방지), RSS·이메일 발송엔 **결정론적 백오프**(의도적 구분). 한 건 실패는 격리하고 계속, N회 초과 시 **dead-letter park**.
+- **idempotency를 DB 제약으로** — `contents.content_hash` UNIQUE = 요약 캐시 키, `contents.original_url`(정규화) UNIQUE = 수정된 글 재수집 방지, `digests(user_id, digest_date)` UNIQUE = 발송 1회. `INSERT ... ON CONFLICT`로 재실행 안전.
+- **점수 함수 = Jaccard** — 최근 7일 후보의 `score>0` 중 top-N(기본 5), 동점은 `published_at` 최신순. 관심사·키워드는 **동일 정규화 함수**(소문자+별칭)로 같은 공간에. (한계·근거는 DESIGN §5)
+- **실패 처리** — LLM 재시도엔 **full jitter**(thundering herd 방지), RSS·이메일 발송엔 **결정론적 백오프**(의도적 구분). RSS는 실패한 소스만 다시 시도. LLM 오류는 일시 장애(다음 실행으로 미룸)와 영구 오류(**dead-letter**, N회 초과 시 park)를 구분. 요약은 건별 커밋.
+- **잡은 얇게, 본체는 따로** — `app/worker.py`의 잡은 의존성을 꺼내 본체를 부르고 결과를 Arq 재시도로 옮기기만 한다. 본체(`app/*/pipeline.py`)는 세션과 provider를 인자로 받아 Arq 없이 실 DB로 테스트한다.
 - **관측** — Flower 대신 **구조화 JSON 로그 + 작업 결과/dead-letter 테이블**.
 
 ---
 
 ## 측정된 숫자 (비용 최적화 근거)
 
-- **테스트 비용 $0** — `pytest` 61개(단위 54 + 통합 7), `FakeProvider` 주입으로 **실 LLM 호출 0회**.
+- **테스트 비용 $0** — `pytest` 119개(단위 93 + 통합 26), `FakeProvider` 주입으로 **실 LLM 호출 0회**.
 - **로컬 추론 $0** — Ollama(EXAONE 3.5 2.4b) 기사 1건 요약: prompt ~500–3700 tok / 출력 ~60–150 tok / **비용 $0(로컬)**. JSON 로그 예:
   ```json
   {"msg":"llm_usage","provider":"ollama","model":"exaone3.5:2.4b","prompt_tokens":2460,"eval_tokens":116,"cost_usd":0}
@@ -98,8 +100,9 @@ docker compose up -d --build  # postgres + redis + app + worker(+scheduler) 일�
   | **캐시 적용(재실행)** | **0** | **0** | ~0s |
 
   > 매 스케줄 실행마다 이미 요약한 글을 다시 부르지 않는다 — 소스·콘텐츠가 쌓일수록 절감폭이 커진다.
+- **컨텍스트 창을 명시하지 않으면 긴 글이 조용히 잘린다** — 12,000자 본문을 Ollama 서버 기본값으로 보내면 5,560토큰 중 2,050토큰만 들어갔다. `num_ctx=8192`를 명시해 전부 읽게 했다(긴 글 18.8s → 45.2s, 보통 길이 글은 동일). 상세: [docs/OLLAMA.md](docs/OLLAMA.md)
 - **중복 발송 0회** — 다이제스트 잡 재실행 시 `already_sent`로 재발송 없음.
-- Anthropic 경로(Claude Haiku) 단가 $1/$5 per 1M tok — 크레딧 충전 시 동일 코드로 측정 가능.
+- **Anthropic 경로(Claude Haiku 4.5) 실측(2026-10-28)** — 같은 코드로 어피티 3건: 호출 3회 / 15,278 tok / 14.96s / **$0.0199**(≈$0.0066/건), 재실행 0회. 상세: [docs/ANTHROPIC-실측.md](docs/ANTHROPIC-실측.md)
 - **점수 함수 진화 근거 (Jaccard → 임베딩, V3 방향)** — 토큰이 안 겹쳐 Jaccard가 0으로 놓치는 의미 동의어를, 임베딩 코사인(bge-m3, 로컬)이 잡아낸다. 실측:
 
   | 관심사 ↔ 콘텐츠 | Jaccard | 코사인 |
@@ -120,6 +123,7 @@ docker compose up -d --build  # postgres + redis + app + worker(+scheduler) 일�
 | GET | `/health` | 헬스 체크 |
 | GET/POST/DELETE | `/interests` | 관심 키워드 등록·조회·삭제 (정규화 적용) |
 | GET | `/dead-letters` | 실패한 요약 작업 관측 |
+| DELETE | `/dead-letters/{id}` | park 해제 — 다음 실행에서 다시 시도 |
 | GET | `/docs` | Swagger UI (관리자 콘솔) |
 
 ---
@@ -128,17 +132,20 @@ docker compose up -d --build  # postgres + redis + app + worker(+scheduler) 일�
 
 ```bash
 docker compose up -d --build          # 전체 스택
+uv sync --extra dev                   # 로컬 개발 환경 (uv.lock 고정 버전)
 pytest                                # 전체 테스트 (실 LLM 호출 0회)
-pytest -x -q tests/test_pipeline.py   # 파이프라인 빠른 검증
+pytest -x -q tests/test_worker.py     # 워커 잡(재시도 변환) 빠른 검증
+TEST_DATABASE_URL=... pytest -m integration   # 실 Postgres 통합 테스트
 alembic upgrade head                  # 마이그레이션
 ruff check . && ruff format .         # 린트 + 포맷
+mypy                                  # 정적 타입 검사 (Protocol 구현체 정합성)
 ```
 
 ---
 
 ## 기술 스택
 
-Python 3.12 · FastAPI · Arq · APScheduler · PostgreSQL · Redis · SQLAlchemy(async)/asyncpg · Alembic · httpx · feedparser · Docker Compose · pytest · ruff
+Python 3.12 · FastAPI · Arq · APScheduler · PostgreSQL · Redis · SQLAlchemy(async)/asyncpg · Alembic · httpx · feedparser · Docker Compose · uv · pytest · ruff · mypy
 
 > Celery는 검토 후 의도적으로 기각(async 일관성). 근거: DESIGN §2.
 
@@ -146,9 +153,9 @@ Python 3.12 · FastAPI · Arq · APScheduler · PostgreSQL · Redis · SQLAlchem
 
 ## 스코프 / 로드맵
 
-**구현 완료**: RSS **다중 소스**(어피티·토스·네이버 D2) + content_hash 중복 제거 / LLM 요약(캐싱) / 관심사 등록 + **점수 전략 스위치(Jaccard ↔ 임베딩 코사인)** / 일일 다이제스트(idempotent) / 실패 처리(재시도·dead-letter park) / 스케줄 자동화 / 구조화 JSON 로깅 / **임베딩 저장(pgvector) + embed_pending** / CI(단위+통합) + 통합 테스트.
+**구현 완료**: RSS **다중 소스**(어피티·토스·네이버 D2) + content_hash·URL 중복 제거 / LLM 요약(캐싱) / 관심사 등록 + **점수 전략 스위치(Jaccard ↔ 임베딩 코사인)** / 일일 다이제스트(idempotent) / 실패 처리(재시도·dead-letter park) / 스케줄 자동화 / 구조화 JSON 로깅 / **임베딩 저장(pgvector) + embed_pending** / CI(린트·타입 검사·단위+통합 테스트·이미지 빌드).
 
-**미구현**: SES 실발송 — `EmailSender` 추상화와 발송 재시도는 있지만 구현체는 `FakeEmailSender`뿐 (렌더 결과는 [docs/samples/](docs/samples/)). mypy([TODO](docs/TODO_MYPY.md)), 수집 fan-out([TODO](docs/TODO_FANOUT.md)).
+**미구현**: SES 실발송 — `EmailSender` 추상화와 발송 재시도는 있지만 구현체는 `FakeEmailSender`뿐 (렌더 결과는 [docs/samples/](docs/samples/)). 수집 fan-out([TODO](docs/TODO_FANOUT.md)).
 
 | 버전 | 계획 |
 |------|------|
@@ -163,13 +170,11 @@ Python 3.12 · FastAPI · Arq · APScheduler · PostgreSQL · Redis · SQLAlchem
 ## 문서
 
 - [docs/DESIGN.md](docs/DESIGN.md) — 기술 결정·메커니즘·성공 기준 (SSOT)
-- [docs/PORTFOLIO.md](docs/PORTFOLIO.md) — 포트폴리오 정리본 · [docs/ONE_PAGER.md](docs/ONE_PAGER.md) — 1페이지 요약
-- [docs/INTERVIEW.md](docs/INTERVIEW.md) — 예상 면접 질문 & 답변 포인트
 - [docs/samples/](docs/samples/) — 산출물 예시(렌더된 다이제스트 이메일)
 - [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) — 기획 원본 · [docs/lede_interest_score.md](docs/lede_interest_score.md) — 점수 함수 초안(DESIGN §5로 흡수) · [docs/OLLAMA.md](docs/OLLAMA.md) — 로컬 LLM(Ollama) 설정
-- [docs/PORTFOLIO_STAR_T.md](docs/PORTFOLIO_STAR_T.md) — STAR-T 형식 포트폴리오
-- [docs/TODO_MYPY.md](docs/TODO_MYPY.md) · [docs/TODO_FANOUT.md](docs/TODO_FANOUT.md) — 알고 미룬 작업과 전환 조건
-- [docs/STUDY_CURRICULUM.md](docs/STUDY_CURRICULUM.md) · [docs/STUDY_NOTES.md](docs/STUDY_NOTES.md) · [docs/PRACTICE.md](docs/PRACTICE.md) — 학습 기록
+- [docs/TODO_FANOUT.md](docs/TODO_FANOUT.md) — 알고 미룬 작업과 전환 조건 · [docs/TODO_MYPY.md](docs/TODO_MYPY.md) — mypy 도입 기록(완료)
+- [docs/ANTHROPIC-실측.md](docs/ANTHROPIC-실측.md) — Anthropic 경로 실측
+- [docs/notes/](docs/notes/) — 개인 정리(포트폴리오 요약·면접 준비·학습 기록). 설계 문서가 아니며 코드보다 늦게 갱신될 수 있음
 
 ## 라이선스
 MIT — [LICENSE](LICENSE)

@@ -1,6 +1,6 @@
-"""수집 오케스트레이션 — fetch와 sink를 주입받아 네트워크·DB로부터 분리.
+"""한 소스 수집 — fetch와 sink를 주입받아 네트워크·DB로부터 분리.
 
-LLM provider 주입(절대규칙 1)과 같은 철학: 파이프라인 로직은 인터페이스만 알고,
+LLM provider 주입과 같은 철학(DESIGN §3-5): 수집 로직은 인터페이스만 알고,
 테스트는 가짜 fetch + 가짜 sink로 비용·부작용 0으로 검증한다.
 """
 
@@ -11,6 +11,7 @@ from typing import Protocol
 
 from app.collect.hashing import compute_content_hash
 from app.collect.rss import parse_feed
+from app.collect.urls import normalize_url
 
 # (feed_url) -> 피드 바이트
 FetchFn = Callable[[str], Awaitable[bytes]]
@@ -21,7 +22,7 @@ class CollectResult:
     source_id: int
     fetched: int  # 파싱된 유효 항목 수
     new: int  # 새로 저장된 수
-    duplicate: int  # content_hash 중복으로 건너뛴 수
+    duplicate: int  # 본문 해시 또는 URL 중복으로 건너뛴 수
 
 
 class ContentSink(Protocol):
@@ -46,7 +47,7 @@ async def collect_source(
     fetch: FetchFn,
     sink: ContentSink,
 ) -> CollectResult:
-    """한 소스를 수집해 저장한다. 재실행해도 content_hash로 중복 0건 (절대규칙 2)."""
+    """한 소스를 수집해 저장한다. 재실행해도 중복 0건 (DESIGN §5 idempotency)."""
     raw = await fetch(feed_url)
     entries = parse_feed(raw)
     new = duplicate = 0
@@ -55,7 +56,7 @@ async def collect_source(
             source_id=source_id,
             title=entry.title,
             body=entry.body,
-            url=entry.url,
+            url=normalize_url(entry.url),
             published_at=entry.published_at,
             content_hash=compute_content_hash(entry.body),
         )

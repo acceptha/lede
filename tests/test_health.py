@@ -1,4 +1,4 @@
-"""뼈대 스모크 테스트 — /health 응답 확인. LLM 실호출 0회 (CLAUDE.md 절대규칙 1)."""
+"""뼈대 스모크 테스트 — /health 응답 확인. LLM 실호출 0회 (DESIGN §3-5)."""
 
 from fastapi.testclient import TestClient
 

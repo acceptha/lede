@@ -1,8 +1,10 @@
-"""Ollama(로컬) provider — 외부 SDK 없이 httpx로 로컬 REST API 호출 (절대규칙 1·4).
+"""Ollama(로컬) provider — 외부 SDK 없이 httpx로 로컬 REST API 호출 (DESIGN §3-5).
 
 - async httpx로 localhost:11434/api/chat 호출 (sync 블로킹 없음)
 - Ollama의 JSON 스키마 `format`으로 구조화 출력(summary_lines/keywords) 강제
-- 로컬 실행이라 비용 $0, rate limit 없음 → 모든 실패는 LLMError(재시도는 잡 재실행이 담당)
+- 로컬 실행이라 비용 $0, rate limit 없음
+- 연결 실패·타임아웃·5xx는 LLMTransientError(서버가 꺼져 있을 뿐 글 탓이 아님),
+  4xx와 잘못된 출력은 LLMError(이 글·이 요청의 문제)
 - usage(토큰)·소요 시간을 구조화 로깅 (cost=0)
 """
 
@@ -11,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from app.llm.provider import LLMError
+from app.llm.provider import LLMError, LLMTransientError
 from app.llm.schema import LLMSummary
 
 logger = logging.getLogger("lede.llm.ollama")
@@ -44,18 +46,30 @@ def _parse_response(data: dict[str, Any]) -> LLMSummary:
         raise LLMError(f"invalid structured output: {exc}") from exc
 
 
+def _to_llm_error(exc: httpx.HTTPError) -> LLMError:
+    """httpx 예외 → 파이프라인 예외. 4xx만 영구 오류, 나머지는 일시 장애."""
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+        return LLMError(f"ollama request rejected: {exc!r}")
+    return LLMTransientError(f"ollama unavailable: {exc!r}")
+
+
 class OllamaProvider:
     def __init__(
         self,
         *,
         base_url: str = "http://localhost:11434",
         model: str = "exaone3.5:2.4b",
+        num_ctx: int = 8192,
+        num_gpu: int | None = None,
         timeout: float = 120.0,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
         self._model = model
-        # 첫 호출은 모델을 메모리에 로딩하느라 느릴 수 있어 타임아웃을 넉넉히
-        self._timeout = timeout
+        self._options: dict[str, Any] = {"temperature": 0, "num_ctx": num_ctx}
+        if num_gpu is not None:
+            self._options["num_gpu"] = num_gpu
+        # 클라이언트는 한 번 만들어 재사용한다(커넥션 재사용). 첫 호출은 모델을 메모리에
+        # 로딩하느라 느릴 수 있어 타임아웃을 넉넉히 둔다.
+        self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout)
 
     async def summarize(self, *, title: str, body: str) -> LLMSummary:
         payload = {
@@ -63,23 +77,27 @@ class OllamaProvider:
             "stream": False,
             "format": _FORMAT,
             "keep_alive": "30m",  # 모델을 메모리에 유지 → 배치/반복 호출 시 콜드 로딩 회피
-            "options": {"temperature": 0},
+            # num_ctx를 명시하지 않으면 서버 기본 컨텍스트 창이 적용돼 긴 본문이
+            # 오류 없이 잘린다. 입력 상한(summarize_max_chars)과 함께 맞춘다.
+            "options": self._options,
             "messages": [
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": f"제목: {title}\n\n본문:\n{body}"},
             ],
         }
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(f"{self._base_url}/api/chat", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
+            resp = await self._client.post("/api/chat", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
         except httpx.HTTPError as exc:
-            # 연결 실패(미실행)·타임아웃·HTTP 에러 모두 LLMError → 격리 후 재실행이 재시도
-            raise LLMError(f"ollama request failed: {exc!r}") from exc
+            raise _to_llm_error(exc) from exc
 
         self._log_usage(data)
         return _parse_response(data)
+
+    async def aclose(self) -> None:
+        """워커 종료 시 HTTP 커넥션을 닫는다."""
+        await self._client.aclose()
 
     def _log_usage(self, data: dict[str, Any]) -> None:
         logger.info(

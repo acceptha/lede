@@ -102,7 +102,8 @@
 
 ## 5단계 — 백그라운드 작업: Redis + Arq + APScheduler (1주)
 
-포트폴리오의 몸통. `app/worker.py`를 한 줄씩 정독하는 단계.
+포트폴리오의 몸통. `app/worker.py`(얇은 잡)와 `app/*/pipeline.py`(본체)를 한 줄씩 정독하는 단계.
+> 2026-12-10 리팩터링으로 잡의 본체가 `collect/pipeline.py`·`summarize/pipeline.py`·`embedding/pipeline.py`·`digest/pipeline.py`로 옮겨졌다. 읽는 순서: `worker.py`의 `run_pipeline` → 각 잡 → 그 잡이 부르는 pipeline 함수.
 
 - [ ] 작업 큐가 필요한 이유 — "API는 즉시 응답, 무거운 일은 워커로".
       큐가 없으면 뭐가 문제인지부터
@@ -148,7 +149,8 @@ dead-letter에 뭐가 쌓이고 재실행 시 뭐가 복구되는지 직접 관�
       Arq ctx로 하는 DI. 본질: "테스트에서 진짜를 가짜로 바꿔 끼우기 위한 장치"
 - [ ] 테스트 — `tests/conftest.py`: pytest fixture, `pytest.mark.integration`,
       TEST_DATABASE_URL 없으면 통합 테스트 skip, TRUNCATE 격리.
-      `tests/test_pipeline.py`: LLM 실호출 0회로 파이프라인 전체 검증
+      `tests/test_worker.py`: 잡의 단계 순서와 재시도 변환 / `tests/integration/test_pipeline_jobs.py`:
+      실 DB + 가짜 provider로 파이프라인 본체 검증 (LLM 실호출 0회)
 
 **검증 질문**: pytest 실행 중 실제 LLM이 절대 호출되지 않는다는 걸
 코드 구조가 어떻게 보장하나?

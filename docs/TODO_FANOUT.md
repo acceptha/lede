@@ -1,6 +1,8 @@
 # TODO — 피드 수집 fan-out (동시 수집)
 
 > 상태: **미적용** (2026-09 기준). 현재 `collect_feeds`는 `for` + `await` 순차 수집.
+>
+> **2026-12-10 갱신:** 아래 본문의 코드 인용은 리팩터링 전 기준이다. 수집 루프는 `app/collect/pipeline.py`의 `collect_all_sources`로 옮겨졌고, 재시도는 잡 단위 `Retry`가 아니라 **소스 단위**(잡 안에서 결정론적 백오프)로 바뀌었다(DESIGN §5). "단위 테스트가 없다"던 전제도 해소됐다 — `tests/integration/test_pipeline_jobs.py`가 소스 격리·재시도·멱등성을 검증한다. fan-out을 적용한다면 대상은 `collect_all_sources`의 소스 루프이고, 소스별 재시도 대기(`sleep`)가 순차 실행 시간을 늘리는 만큼 적용 동기는 전보다 커졌다.
 > 성격: 성능 개선. **지금은 실익이 없어 미룬 것** — mypy(미완성 항목)와 성격이 다르다.
 > 관련: CLAUDE.md 절대규칙 4·5, DESIGN.md §2 · §5
 
@@ -150,7 +152,7 @@ monkeypatch로 가짜 대체할 뿐이고, 내부 로직을 검증하지 않는�
 
 리팩터링 전에 테스트를 먼저 붙인다 — **테스트 없이 동시성 코드를 고치면 안 된다.**
 
-- [ ] `collect_feeds` 단위 테스트 추가 (가짜 fetch + 가짜 sink)
+- [x] 수집 테스트 추가 — `tests/integration/test_pipeline_jobs.py` (2026-12-10, 가짜 fetch + 실 DB)
   - 소스 3개 중 1개가 `httpx.HTTPError`를 던져도 나머지 2개가 수집되는가 (실패 격리)
   - `failed` 카운트가 맞는가
   - 재실행 시 `duplicate`로 세는가 (멱등성)
@@ -160,7 +162,7 @@ monkeypatch로 가짜 대체할 뿐이고, 내부 로직을 검증하지 않는�
 
 ## 7. 체크리스트
 
-- [ ] `collect_feeds` 단위 테스트 선행 작성
+- [x] 수집 테스트 선행 작성 (2026-12-10)
 - [ ] `MAX_CONCURRENT_FETCH` 상수 추가 (`app/worker.py`)
 - [ ] `collect_source` 시그니처 결정 (fetch 분리 여부)
 - [ ] fan-out/fan-in 적용

@@ -4,6 +4,7 @@
 > 개정: v1.1 (2026-06-12) — 다이제스트 스키마 모순 해소, 점수 적용 정책 확정, 성공 기준 보강
 > 개정: v1.2 (2026-07) — 소스 3곳 채택(§11), 임베딩 점수 전략(V3 일부) 반영(§5·§10)
 > 개정: v1.3 (2026-10-20) — 구현 현행화: `dead_letters`·`summaries.embedding` 스키마 추가(§5), 성공 기준 달성 표시(§9), 이메일 발송은 Fake만 구현임을 명시(§4·§7·§8), 미해결 질문 정리(§11)
+> 개정: v1.4 (2026-12-10) — 코드 리뷰 반영: 수집 재시도를 소스 단위로(§5), LLM 오류를 일시/영구로 구분(§5), 요약 건별 커밋(§5), 후보 기간·URL 중복 차단(§5·§7), 다이제스트 날짜를 스케줄 타임존 기준으로(§5), compose에 migrate 단계 추가(§8)
 > 상태: APPROVED
 > 모드: Builder (백엔드 포트폴리오)
 > 참조 기획서: [PROJECT_PLAN.md](./PROJECT_PLAN.md)
@@ -34,11 +35,11 @@
 | 언어 | Python 3.12+ | 3.7 EOL → 최신 LTS급 |
 | API 서버 | **FastAPI** | async, Pydantic 검증, 자동 OpenAPI 문서 |
 | 워커 | **Arq** | async 네이티브 → API와 동일한 멘탈 모델로 코드 통일 |
-| 스케줄러 | **APScheduler** | MVP엔 충분. **worker 컨테이너 내 별도 프로세스로 기동** (전용 컨테이너 불필요). 운영 시 Arq cron으로 흡수 가능 |
+| 스케줄러 | **APScheduler** | MVP엔 충분. **worker 컨테이너 내 별도 프로세스로 기동** (전용 컨테이너 불필요). 둘 중 한 프로세스라도 죽으면 컨테이너를 내려 재시작시킨다(스케줄러만 조용히 죽는 상황 방지). 운영 시 Arq cron으로 흡수 가능 |
 | DB | **PostgreSQL** | |
 | 캐시 / 브로커 | **Redis** | Arq 작업 큐 + 캐시 겸용 |
 | AI | **LLM 추상화 레이어** | 저비용 모델 시작, 프롬프트 캐싱, 공급자 교체 가능 |
-| 컨테이너 | **Docker / docker-compose** | app + worker + postgres + redis 일괄 기동 |
+| 컨테이너 | **Docker / docker-compose** | app + worker + postgres + redis 일괄 기동 (+ 한 번 돌고 끝나는 migrate 단계) |
 | 테스트 | **pytest + 가짜 LLM provider 주입** | 비용 0원으로 파이프라인 검증 |
 
 ### 왜 Arq인가 (vs Celery)
@@ -119,7 +120,7 @@ Redis                    작업 대기열 + 캐시                         ← �
 |--------|----------|----------|
 | `users` | id, email, nickname, created_at | MVP는 seed 1명. 비밀번호/인증은 V2 |
 | `sources` | id, source_name, source_url, source_type | RSS URL 등록 |
-| `contents` | id, source_id, title, content, original_url, published_at, **content_hash** | `content_hash`로 중복 차단 + 요약 캐시 키 |
+| `contents` | id, source_id, title, content, **original_url**, published_at, **content_hash**, collected_at | `content_hash` UNIQUE로 본문이 같은 글 차단 + 요약 캐시 키. `original_url`(정규화된 URL) UNIQUE로 주소가 같은 글 차단. `collected_at`은 발행일 없는 글의 후보 기간 판정용 |
 | `summaries` | id, content_id, summary, keywords, reading_time, **embedding** | 본문 해시 기준 캐싱 → 같은 글 재요약 금지. **keywords는 JSONB 배열**(정규화된 canonical 태그, 필요 시 GIN 인덱스). **embedding은 `vector(1024)`**(bge-m3 기준, V3) — NULL이면 `embed_pending` 대상. 모델 교체로 차원이 바뀌면 마이그레이션 필요 |
 | `user_interests` | id, user_id, keyword | 점수 계산 입력. **등록 시 키워드 정규화 함수 적용** (아래 적용 정책 참고) |
 | `user_events` | id, user_id, content_id, event_type(view/click/save), created_at | V4 추천 엔진용 데이터 적재 (MVP는 쌓기만) |
@@ -140,11 +141,15 @@ Redis                    작업 대기열 + 캐시                         ← �
 - `content_hash` 캐싱으로 동일 콘텐츠 재요약 0회
 
 ### 실패 처리 (확정 — 신규)
-- **재시도/백오프:** LLM·SES·RSS 호출은 Arq의 재시도 + 지수 백오프
+- **재시도/백오프:** LLM·SES·RSS 호출은 지수 백오프로 재시도. 재시도 단위는 경로마다 다르다 — LLM 429와 발송 실패는 **잡 단위**(Arq `Retry`), RSS는 **소스 단위**(잡 안에서)
   - **LLM 요약 경로엔 full jitter 적용** — 새 글 다수를 병렬로 요약하다 공유 rate limit(429)에 걸리면 작업들이 동시에 실패→동시에 재시도하며 thundering herd가 발생한다. 대기 시간을 `random(0, base × 2**attempt)`로 무작위화(full jitter)해 재시도 파도를 흩뿌린다. (Arq `Retry(defer=...)`에 이 값을 실어 보냄)
+  - **RSS는 소스 단위로 재시도 (v1.4)** — 한 소스가 실패했다고 잡 전체를 재시도하면 멀쩡한 소스를 다시 긁고, 뒤 단계(요약·발송)가 밀리며, 잡의 재시도 횟수를 수집이 다 써서 요약 쪽 429 재시도 여유가 사라진다. 그래서 실패한 소스만 `COLLECT_MAX_TRIES`(기본 3)회까지 다시 시도하고, 끝내 실패하면 로그와 결과 요약(`failed`)에 남긴 채 다음 단계로 진행한다.
   - **RSS·이메일 발송엔 jitter 미적용 (의도된 생략)** — RSS는 피드마다 호스트가 달라 한 대상에 몰리지 않고, 발송은 하루 1통(단일 유저)이라 herd가 없다. 불필요한 무작위화를 피하는 분별이지 누락이 아니다. → 두 경로는 결정론적 지수 백오프 그대로. (발송 경로의 백오프는 `EmailError` 기준으로 구현돼 있고, 실제 sender는 현재 Fake — SES 연결 시 그대로 적용된다.)
-- **dead-letter:** N회 실패한 작업은 `dead_letters` 테이블에 기록하고 파이프라인은 계속 진행 (한 건 실패가 전체를 막지 않음)
+- **dead-letter:** N회 실패한 작업은 `dead_letters` 테이블에 기록하고 파이프라인은 계속 진행 (한 건 실패가 전체를 막지 않음). park된 글은 `DELETE /dead-letters/{id}`로 풀 수 있다
+- **LLM 오류 분류 (v1.4):** "다시 하면 될 일인가"로 나눈다. **영구 오류**(잘못된 구조화 출력, 4xx)만 dead-letter에 쌓는다. **일시 장애**(연결 실패·타임아웃·5xx)는 글 탓이 아니므로 쌓지 않고 다음 실행으로 미룬다 — 구분하지 않으면 공급자가 며칠 죽은 것만으로 밀린 글이 전부 park되어 영구 제외된다. 일시 장애가 3회 연속되면 공급자가 내려간 것으로 보고 그 실행의 요약을 접는다(남은 글마다 타임아웃을 기다리지 않음). **429**는 잡 단위 full jitter 재시도이고, 마지막 시도에서도 429면 잡을 실패시키지 않고 이미 요약된 글로 다이제스트까지 진행한다
+- **요약은 건별 커밋 (v1.4):** LLM 호출은 느리고 비용이 든다. 한 건 끝날 때마다 커밋해, 도중에 프로세스가 죽거나 잡 타임아웃에 걸려도 끝난 요약은 남는다(재요약 0회 유지). 한 실행의 요약 건수는 `SUMMARIZE_BATCH_LIMIT`(기본 50)으로 제한하고 남은 글은 다음 실행이 이어서 처리한다
 - **idempotency:** 파이프라인 재실행해도 (1) 요약은 `content_hash`로, (2) 발송은 `digests`의 (user_id, digest_date) 유니크 제약으로 중복 방지
+- **다이제스트 날짜 (v1.4):** `digest_date`는 서버 시계가 아니라 **스케줄 타임존(`SCHEDULE_TIMEZONE`) 기준**이다. 컨테이너 시계는 UTC라, KST 08:00 실행 시 UTC 날짜를 쓰면 하루 밀린다. 스케줄러가 enqueue 시점에 날짜를 확정해 잡 인자로 넘기므로, 재시도가 자정을 넘겨도 같은 날짜의 다이제스트로 처리된다
 
 ### 관심도 점수 함수 (확정 — 키워드 겹침)
 
@@ -172,7 +177,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 
 #### 적용 정책 (확정 — v1.1 신규)
 
-측도(Jaccard)만큼 중요한 것이 **입력 품질과 절단 방식**이다. 다음 세 가지를 MVP에 포함한다.
+측도(Jaccard)만큼 중요한 것이 **입력 품질과 절단 방식**이다. 다음 네 가지를 MVP에 포함한다.
 
 1. **키워드 정규화 (통제 어휘)** — Jaccard의 최대 약점인 표기 흔들림(`도커`/`Docker`/`docker`, `람다`/`AWS Lambda`)은
    V3 임베딩 없이 생성 시점에 막는다. LLM 요약 프롬프트에서 키워드를 **canonical 형태(영문 소문자, 별칭 통일)**로
@@ -186,6 +191,9 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
    깎이는 현상이 *측정되면*, 위 표의 Tversky 지수에서 α=0, β=1로 둔 비대칭형 `|A∩B|/|B|`
    ("콘텐츠 키워드 중 관심사에 닿는 비율")로 전환을 검토한다. 측정 전 선제 도입은 하지 않는다 — 본 문서의
    "측정 후에만 승급" 원칙과 동일.
+4. **후보 기간 (v1.4 신규)** — 후보는 최근 `DIGEST_CANDIDATE_DAYS`(기본 7)일 안에 발행된 글로 제한한다(발행일이 없으면 수집 시각 기준).
+   기간이 없으면 한 번 안 뽑힌 글이 영원히 후보로 남아 몇 달 전 글이 오늘 다이제스트에 들어갈 수 있고, 후보 수도 끝없이 늘어난다.
+   7일은 측정으로 정한 값이 아니라 출발값이다 — 소스의 발행 빈도를 보고 조정한다.
 
 #### 참고 출처
 - **Jaccard 계수:** Jaccard, P. (1901). *Étude comparative de la distribution florale dans une portion des Alpes et des Jura.* Bulletin de la Société Vaudoise des Sciences Naturelles, 37, 547–579. (영문판: Jaccard, P. (1912). *The distribution of the flora in the alpine zone.* New Phytologist, 11(2), 37–50.)
@@ -226,7 +234,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 - 동시에: docker-compose 뼈대(app+worker+postgres+redis), pytest 첫 통과
 
 ### MVP (약 2~4주)
-- RSS 다중 소스 수집 + 중복 제거(URL 정규화 + content_hash)
+- RSS 다중 소스 수집 + 중복 제거(URL 정규화 + content_hash) — URL은 scheme·host 소문자화, fragment·추적 쿼리(`utm_*` 등) 제거 후 UNIQUE. 본문이 수정돼 해시가 달라진 글도 URL이 같으면 다시 수집하지 않는다(수정본 재요약은 하지 않는 선택)
 - LLM 요약 (캐싱 적용)
 - 관심사 등록 + 단순 점수 기반 필터링 (점수 함수 1개 + 키워드 정규화 + top-N 선정)
 - Email 일일 다이제스트 발송 (idempotent)
@@ -238,7 +246,8 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 
 ## 8. 배포 / 운영
 
-- **docker-compose up** 한 줄로 전체 스택 재현 (app + worker + postgres + redis)
+- **docker-compose up** 한 줄로 전체 스택 재현 (app + worker + postgres + redis). 마이그레이션·seed는 `migrate` 단계가 먼저 수행하고, 성공해야 app·worker가 뜬다
+- 의존성은 `uv.lock`으로 버전을 고정한다 — 로컬·Docker·CI가 같은 버전을 설치해야 "재현"이 시간이 지나도 유지된다
 - README에 아키텍처 다이어그램 + 분리 설계 근거
 - 기획서의 AWS EC2/RDS/S3는 **"이런 클라우드 아키텍처를 안다"는 설계 의도**로 README에 명시 (실제 상시배포는 안 함)
 - 라이브 URL이 필요해지면 → 배치 성격에 맞는 **Lambda + EventBridge(cron)** 를 후속 마일스톤으로 (비용 거의 0). MVP 범위 아님.
@@ -253,15 +262,15 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 
 ## 9. 성공 기준
 
-> 현황 기준일: 2026-10-20
+> 현황 기준일: 2026-12-10
 
-- [x] `docker compose up` 한 줄로 전체 스택 기동 (worker가 마이그레이션·seed·스케줄러까지 자동)
+- [x] `docker compose up` 한 줄로 전체 스택 기동 (migrate 단계가 마이그레이션·seed, worker가 스케줄러까지 자동)
 - [ ] RSS 다중 소스 → 요약 → 일일 다이제스트 이메일이 스케줄대로 자동 발송 — **부분 달성**: 다중 소스 수집·요약·다이제스트 빌드는 스케줄로 자동 실행. **실제 메일 발송은 미달성**(sender가 Fake, §8)
-- [x] 같은 콘텐츠 재실행 시 재요약 0회, 중복 발송 0회 (실 Postgres 통합 테스트로 검증)
+- [x] 같은 콘텐츠 재실행 시 재요약 0회, 중복 발송 0회 (실 Postgres 통합 테스트로 검증 — 배치 도중 죽은 뒤 재실행하는 경우 포함)
 - [x] 관심사와 키워드가 전혀 겹치지 않는 콘텐츠는 다이제스트에 미포함 — **`SCORING_STRATEGY=jaccard`(기본) 기준.** `embedding` 전략은 하한선이 없어 미보장(§5 "알려진 한계")
-- [x] LLM 호출 실패가 전체 파이프라인을 멈추지 않음 (실패 격리 + `dead_letters` retry-then-park)
+- [x] LLM 호출 실패가 전체 파이프라인을 멈추지 않음 (실패 격리 + `dead_letters` retry-then-park, 일시 장애는 park하지 않음 — `tests/integration/test_pipeline_jobs.py`)
 - [x] pytest가 가짜 LLM provider로 비용 0원에 파이프라인 통과
-- [x] LLM 비용을 측정된 숫자로 README에 제시 (캐싱 전/후 비교 — 로컬 EXAONE 3.5 기준 토큰·시간)
+- [x] LLM 비용을 측정된 숫자로 README에 제시 (캐싱 전/후 비교 — 로컬 EXAONE 3.5 기준 토큰·시간, Anthropic Haiku 4.5 기준 토큰·시간·USD는 [ANTHROPIC-실측.md](./ANTHROPIC-실측.md))
 
 ---
 
@@ -270,7 +279,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 | 버전 | 내용 |
 |------|------|
 | V2 | 가입/로그인/JWT 인증, 멀티유저, Slack/Discord/Telegram 연동, SES 프로덕션 |
-| V3 (일부 구현) | **임베딩 provider(ollama bge-m3) + pgvector 저장 + 점수 전략 스위치(jaccard↔embedding) 완료.** 유사 콘텐츠 추천·재랭킹·코사인 threshold 튜닝(관찰 트리거)·Jaccard+임베딩 하이브리드는 확장 여지 |
+| V3 (일부 구현) | **임베딩 provider(ollama bge-m3) + pgvector 저장 + 점수 전략 스위치(jaccard↔embedding) 완료.** 임베딩 단계는 `SCORING_STRATEGY=embedding`일 때만 파이프라인에서 실행된다(쓰지 않을 벡터를 만들지 않음, v1.4). 유사 콘텐츠 추천·재랭킹·코사인 threshold 튜닝(관찰 트리거)·Jaccard+임베딩 하이브리드는 확장 여지 |
 | V4 | `user_events` 기반 개인화 추천 엔진, AI 에이전트 큐레이션 |
 | V5 | SaaS 공개, 유료 구독 모델 검토 |
 
@@ -278,7 +287,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 
 ## 11. 미해결 질문
 
-- ~~LLM 공급자 1순위?~~ → **잠정 해소(2026-06): 로컬 Ollama(EXAONE 3.5 2.4b).** 1순위였던 Anthropic(Claude Haiku)은 결제 불가로 실측하지 못함 — 코드 경로는 유지. Anthropic 대비 한국어 요약 품질 비교는 미측정. 근거: [OLLAMA.md](./OLLAMA.md)
+- ~~LLM 공급자 1순위?~~ → **잠정 해소(2026-06): 로컬 Ollama(EXAONE 3.5 2.4b).** 1순위였던 Anthropic(Claude Haiku)은 당시 결제 불가로 실측하지 못했고 코드 경로만 유지 → **2026-10-28 같은 코드로 실측 완료**(3건 $0.0199, 건당 ~5s): [ANTHROPIC-실측.md](./ANTHROPIC-실측.md). 한국어 요약 품질의 정량 비교는 여전히 미측정. 근거: [OLLAMA.md](./OLLAMA.md)
 - 다이제스트 발송 시각 (매일 1회·top-5는 확정, 시각과 사용자 설정은 V2)
 - ~~RSS 첫 소스 후보~~ → **해소(2026-06): 어피티 채택.** 아래 소스 조사 결과 참고.
 - 통제 어휘(canonical 태그) 초안 확보 방법 — 수동 시드 목록 vs 첫 수집분 키워드에서 추출 후 정리

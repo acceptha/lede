@@ -1,7 +1,20 @@
 # TODO — mypy 정적 타입 검사 도입
 
-> 상태: **미도입** (2026-09 기준)
-> 성격: 의도적 기각이 아니라 **미완성 항목**. 넣어야 할 것을 아직 안 넣은 상태다.
+> 상태: **도입 완료 (2026-12-10)** — 아래 본문은 도입 전에 쓴 계획이고, 실제 결과는 바로 아래 "도입 결과"에 있다.
+> 성격: 의도적 기각이 아니라 **미완성 항목**이었다.
+
+## 도입 결과 (2026-12-10)
+
+- 설정은 `pyproject.toml`의 `[tool.mypy]`. 계획의 최소 설정에서 한 단계 더 조여 `disallow_untyped_defs`·`check_untyped_defs`·`warn_return_any`까지 켰다(오류가 15건뿐이라 한 번에 가능했다). `strict = true`는 아직 아니다.
+- 처음 실행에서 나온 15건은 전부 고쳤다. `# type: ignore`는 쓰지 않았다. 유형별로:
+  - `Any`가 새는 곳(`ctx`·feedparser 항목·JSON 응답에서 꺼낸 값)을 `int(...)`·`str(...)`·명시 어노테이션으로 좁힘
+  - DML 결과의 `rowcount` — `execute`의 선언 타입이 `Result`라 `CursorResult`로 `cast`
+  - NULL 가능 컬럼을 그대로 `set()`·`list()`에 넣던 곳에 `is not None` 필터
+  - Anthropic 요청 인자를 SDK의 TypedDict(`ToolParam`·`MessageParam` 등)로 선언
+  - 라우터 반환 타입을 실제 반환값(ORM 행)에 맞춤 — 변환은 `response_model`이 한다
+- **검증:** `OllamaProvider.summarize`의 인자명을 `body` → `text`로 바꾸면 `app/llm/factory.py`에서 `Incompatible return value type (got "OllamaProvider", expected "LLMProvider")`가 난다. 확인 후 되돌렸다.
+- CI의 `test` 잡에 `uv run mypy` 스텝 추가(ruff와 pytest 사이). 검사 범위는 `app/`만 — `tests/`는 대상이 아니다.
+
 > 관련: CLAUDE.md 절대규칙 1(LLM 추상화), DESIGN.md §2
 
 ---
@@ -122,7 +135,7 @@ mypy app/                         # 정적 타입 검사 (Protocol 구현체 정
 |---|---|
 | 서드파티 스텁 없음 (feedparser, arq, pgvector, apscheduler) | 위 `ignore_missing_imports` 오버라이드 |
 | SQLAlchemy 2.0 `Mapped[...]` | 2.0은 PEP 681을 지원해 mypy가 기본 인식. 별도 플러그인 불필요 |
-| `ctx: dict`에서 꺼낸 값 (`ctx["llm_provider"]`) | `dict`는 값 타입이 `Any` → 검사가 느슨하다. `provider: LLMProvider = ctx[...]` 처럼 **명시 어노테이션**을 붙여야 검사 지점이 생긴다 (worker.py는 이미 그렇게 되어 있음) |
+| `ctx: dict`에서 꺼낸 값 (`ctx["llm_provider"]`) | `dict`는 값 타입이 `Any` → 검사가 느슨하다. `provider: LLMProvider = ctx[...]` 처럼 **명시 어노테이션**을 붙여야 검사 지점이 생긴다 (2026-12-10 리팩터링 후 worker.py는 `ctx[...]`를 본체 함수에 바로 넘긴다 — 본체 함수의 파라미터 타입이 검사 지점이 된다) |
 | Pydantic v2 | 공식 mypy 플러그인이 있으나 v2는 기본 지원이 좋아 초기엔 불필요 |
 | 오류가 대량 발생 | `# type: ignore[에러코드]`로 임시 봉인 후 후속 커밋에서 제거. **파일 단위 무시는 지양** |
 
@@ -165,12 +178,12 @@ mypy app/                         # 정적 타입 검사 (Protocol 구현체 정
 
 ## 6. 체크리스트
 
-- [ ] `pyproject.toml` dev 의존성 + `[tool.mypy]` 블록 추가
-- [ ] `mypy app/` 로컬 실행 → 오류 목록 확보
-- [ ] 오류 수정 (또는 `# type: ignore[코드]` 임시 봉인)
-- [ ] `.github/workflows/ci.yml` 에 스텝 추가
-- [ ] `CLAUDE.md` 명령어 섹션에 한 줄 추가
-- [ ] **검증**: 일부러 시그니처를 깨서 mypy가 잡는지 확인
+- [x] `pyproject.toml` dev 의존성 + `[tool.mypy]` 블록 추가
+- [x] `mypy app/` 로컬 실행 → 오류 목록 확보
+- [x] 오류 수정 (`# type: ignore` 없이)
+- [x] `.github/workflows/ci.yml` 에 스텝 추가
+- [x] `CLAUDE.md` 명령어 섹션에 한 줄 추가
+- [x] **검증**: 일부러 시그니처를 깨서 mypy가 잡는지 확인
 - [ ] 커밋: `chore(ci): add mypy static type check`
 
 **커밋 메시지 본문 초안**

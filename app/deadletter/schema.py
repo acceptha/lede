@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict
 class DeadLetterOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    id: int
     job_type: str
     content_id: int | None
     error: str

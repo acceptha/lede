@@ -1,7 +1,7 @@
-"""요약 오케스트레이션 — provider를 주입받아 LLM SDK로부터 분리 (절대규칙 1).
+"""한 건 요약 — provider를 주입받아 LLM SDK로부터 분리 (DESIGN §3-5).
 
-HTML 제거(토큰 절약) → provider 호출(구조화 출력) → 키워드 정규화(규칙6) →
-읽기 시간 직접 계산(규칙3). DB는 모른다 — 저장은 repository가 담당.
+HTML 제거(토큰 절약) → 길이 상한 → provider 호출(구조화 출력) → 키워드 정규화 →
+읽기 시간 직접 계산. DB는 모른다 — 저장은 repository가 담당.
 """
 
 from dataclasses import dataclass
@@ -25,9 +25,14 @@ async def summarize_content(
     body: str,
     provider: LLMProvider,
     chars_per_min: int = 500,
+    max_chars: int | None = None,
 ) -> SummaryData:
+    """max_chars를 주면 LLM에는 앞부분만 보낸다(비용·컨텍스트 창 통제).
+
+    읽기 시간은 잘리기 전 전체 본문으로 계산한다 — 독자가 읽을 분량은 원문 전체다.
+    """
     text = html_to_text(body)
-    result = await provider.summarize(title=title, body=text)
+    result = await provider.summarize(title=title, body=text[:max_chars] if max_chars else text)
     return SummaryData(
         summary="\n".join(result.summary_lines),
         keywords=normalize_keywords(result.keywords),

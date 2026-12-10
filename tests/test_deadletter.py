@@ -10,7 +10,8 @@ from app.main import app
 
 
 class _Row:
-    def __init__(self, job_type, content_id, error, attempts):
+    def __init__(self, job_type, content_id, error, attempts, id=1):
+        self.id = id
         self.job_type = job_type
         self.content_id = content_id
         self.error = error
@@ -28,6 +29,11 @@ class FakeDeadLetterRepo:
 
     async def list(self):
         return self._rows
+
+    async def delete(self, dead_letter_id):
+        before = len(self._rows)
+        self._rows[:] = [r for r in self._rows if r.id != dead_letter_id]
+        return len(self._rows) < before
 
 
 @pytest.fixture
@@ -56,3 +62,15 @@ def test_list_dead_letters_empty(client_with_rows):
     resp = client_with_rows([]).get("/dead-letters")
     assert resp.status_code == 200
     assert resp.json() == []
+
+
+def test_release_dead_letter_removes_row(client_with_rows):
+    # 행을 지우면 park가 풀린다 → 다음 실행이 그 글을 다시 시도
+    rows = [_Row("summarize", 7, "bad output", 3, id=5)]
+    client = client_with_rows(rows)
+    assert client.delete("/dead-letters/5").status_code == 204
+    assert client.get("/dead-letters").json() == []
+
+
+def test_release_unknown_dead_letter_is_404(client_with_rows):
+    assert client_with_rows([]).delete("/dead-letters/999").status_code == 404

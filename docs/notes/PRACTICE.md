@@ -177,7 +177,7 @@ async gather        : 0.70s     ← 여기서 이득
 **배우는 것 (핵심)**
 - **`async`만 붙여도 빨라지지 않는다.** `for` + `await`는 sync와 동작이 같다
 - 이득은 **`gather`로 대기를 겹칠 때** 생긴다
-- 그래서 현재 `collect_feeds`는 async지만 성능 이득이 없다 → [TODO_FANOUT.md](./TODO_FANOUT.md)
+- 그래서 현재 `collect_feeds`는 async지만 성능 이득이 없다 → [TODO_FANOUT.md](../TODO_FANOUT.md)
 
 > `requests`가 없으면 `pip install requests`. 네트워크가 막혀 있으면 URL을 `httpbin.org/delay/1`
 > 같은 것으로 바꾸거나, `asyncio.sleep`/`time.sleep`으로 대체해도 결론은 동일하다.
@@ -462,7 +462,7 @@ DESIGN §5 실측(`AI↔인공지능` 0.828 vs Jaccard 0.0)을 내 데이터로 
 
 ### M-1. Protocol 정합성이 실제로 잡히는지 (15분)
 
-[TODO_MYPY.md](./TODO_MYPY.md)대로 mypy를 설치한 뒤:
+[TODO_MYPY.md](../TODO_MYPY.md)대로 mypy를 설치한 뒤:
 
 1. `app/llm/providers/anthropic.py`의 `summarize` 인자명을 `body` → `text`로 임시 변경
 2. `pytest` 실행 → **통과한다** (Fake만 쓰니까)

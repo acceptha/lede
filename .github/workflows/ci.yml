@@ -1,6 +1,7 @@
 name: CI
 
 # push·PR(main)마다 린트 + 테스트. 외부 서비스 불필요(테스트는 가짜 주입, LLM 실호출 0).
+# 의존성은 uv.lock에 고정된 버전 그대로 설치한다(로컬·Docker·CI가 같은 버전).
 on:
   push:
     branches: [main]
@@ -16,21 +17,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
 
-      - name: Install dependencies
+      - name: Install dependencies (uv.lock 고정)
         run: |
-          python -m pip install --upgrade pip
-          pip install ".[dev]"
+          python -m pip install uv==0.7.8
+          uv sync --frozen --extra dev
+
+      - name: Lock file is up to date
+        run: uv lock --check
 
       - name: Lint (ruff)
         run: |
-          ruff check .
-          ruff format --check .
+          uv run ruff check .
+          uv run ruff format --check .
+
+      # Protocol 구현체(provider·sender)의 시그니처 정합성 — pytest는 Fake만 주입하므로
+      # 실제 구현체가 인터페이스와 어긋나도 테스트로는 드러나지 않는다.
+      - name: Type check (mypy)
+        run: uv run mypy
 
       - name: Test (unit, DB 불필요)
-        run: pytest -q -m "not integration"
+        run: uv run pytest -q -m "not integration"
+
+      - name: Docker image builds
+        run: docker build -t lede:ci .
 
   integration:
     runs-on: ubuntu-latest
@@ -46,21 +56,28 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U lede"
           --health-interval 5s --health-timeout 3s --health-retries 5
+    env:
+      DATABASE_URL: postgresql+asyncpg://lede:lede@localhost:5432/lede_test
+      TEST_DATABASE_URL: postgresql+asyncpg://lede:lede@localhost:5432/lede_test
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
 
-      - name: Install dependencies
+      - name: Install dependencies (uv.lock 고정)
         run: |
-          python -m pip install --upgrade pip
-          pip install ".[dev]"
+          python -m pip install uv==0.7.8
+          uv sync --frozen --extra dev
+
+      # 테스트 스키마를 create_all이 아니라 마이그레이션으로 만든다 → 마이그레이션이
+      # 깨졌거나 모델과 어긋나면 여기서 잡힌다.
+      - name: Apply migrations
+        run: uv run alembic upgrade head
+
+      - name: Models match migrations
+        run: uv run alembic check
 
       - name: Test (integration, 실 Postgres)
-        env:
-          TEST_DATABASE_URL: postgresql+asyncpg://lede:lede@localhost:5432/lede_test
-        run: pytest -q -m integration
+        run: uv run pytest -q -m integration

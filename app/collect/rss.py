@@ -1,7 +1,7 @@
 """RSS 수집 — 네트워크(async httpx)와 파싱(feedparser)을 분리.
 
 fetch_feed: 네트워크 I/O만 (async). parse_feed: 받아온 바이트를 파싱 (순수 함수, I/O 없음).
-이렇게 나눠야 테스트에서 네트워크 없이 parse_feed를 검증할 수 있다 (절대규칙 4).
+이렇게 나눠야 테스트에서 네트워크 없이 parse_feed를 검증할 수 있다.
 """
 
 from datetime import UTC, datetime
@@ -21,6 +21,13 @@ USER_AGENT = (
 )
 
 
+class FeedFetchError(Exception):
+    """피드를 가져오지 못함(연결 실패·타임아웃·4xx/5xx).
+
+    수집 로직이 httpx 예외 타입을 직접 알지 않도록 여기서 한 번 감싼다.
+    """
+
+
 class RawEntry(BaseModel):
     """피드에서 추출한 한 건의 원문 (DB 저장 전 단계)."""
 
@@ -31,9 +38,12 @@ class RawEntry(BaseModel):
 
 
 async def fetch_feed(url: str, client: httpx.AsyncClient) -> bytes:
-    """피드 원본 바이트를 가져온다. 4xx/5xx면 예외 → 호출부에서 재시도 판단."""
-    resp = await client.get(url)
-    resp.raise_for_status()
+    """피드 원본 바이트를 가져온다. 실패는 FeedFetchError → 호출부에서 재시도 판단."""
+    try:
+        resp = await client.get(url)
+        resp.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise FeedFetchError(f"{url}: {exc!r}") from exc
     return resp.content
 
 
@@ -41,8 +51,8 @@ def _extract_body(entry: Any) -> str:
     """본문 추출: content[].value(전문) 우선, 없으면 summary(요약)."""
     contents = entry.get("content")
     if contents:
-        return contents[0].get("value", "")
-    return entry.get("summary", "")
+        return str(contents[0].get("value", ""))
+    return str(entry.get("summary", ""))
 
 
 def _extract_published(entry: Any) -> datetime | None:
@@ -50,7 +60,8 @@ def _extract_published(entry: Any) -> datetime | None:
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed is None:
         return None
-    return datetime(*parsed[:6], tzinfo=UTC)
+    year, month, day, hour, minute, second = parsed[:6]
+    return datetime(year, month, day, hour, minute, second, tzinfo=UTC)
 
 
 def parse_feed(raw: bytes) -> list[RawEntry]:

@@ -1,7 +1,7 @@
-"""요약 서비스 단위 테스트 — FakeProvider 주입, LLM 실호출 0회 (절대규칙 1).
+"""요약 서비스 단위 테스트 — FakeProvider 주입, LLM 실호출 0회 (DESIGN §3-5).
 
-읽기 시간을 LLM이 아니라 글자수로 계산하는지(규칙3), 키워드를 정규화하는지(규칙6),
-HTML을 제거해 토큰을 아끼는지(규칙3)를 검증한다.
+읽기 시간을 LLM이 아니라 글자수로 계산하는지, HTML을 제거해 토큰을 아끼는지
+(DESIGN §5 비용 최적화), 키워드를 정규화하는지(DESIGN §5 적용 정책 1)를 검증한다.
 """
 
 from app.llm.providers.fake import FakeProvider
@@ -37,3 +37,12 @@ async def test_html_stripped_before_provider_for_token_saving():
     # provider에는 태그·script 내용이 제거된 텍스트만 전달돼야 한다
     assert provider.last_body == "안녕 세계"
     assert "<" not in (provider.last_body or "")
+
+
+async def test_max_chars_truncates_llm_input_but_not_reading_time():
+    provider = FakeProvider(LLMSummary(summary_lines=["x"], keywords=[]))
+    data = await summarize_content(
+        title="t", body="가" * 1000, provider=provider, chars_per_min=500, max_chars=300
+    )
+    assert len(provider.last_body or "") == 300  # LLM에는 앞 300자만
+    assert data.reading_time == 2  # 읽기 시간은 원문 1000자 기준

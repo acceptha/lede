@@ -1,7 +1,8 @@
 """점수 선정 — 후보들을 Jaccard로 점수 매겨 top-N 선정 (DESIGN §5 적용 정책).
 
 정책: score>0 만, 상위 N건(기본 5), 동점은 published_at 최신순. 0건이면 빈 리스트.
-양쪽 키워드를 정규화 후 비교(이미 canonical이라 멱등·방어적) → 표기 흔들림 흡수(규칙6).
+양쪽 키워드를 정규화 후 비교(이미 canonical이라 멱등·방어적) → 표기 흔들림 흡수
+(DESIGN §5 적용 정책 1).
 """
 
 from dataclasses import dataclass

@@ -1,5 +1,7 @@
 """실 DB 통합 테스트 — pgvector 임베딩 저장 + 코사인 최근접 검색 (V3)."""
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from sqlalchemy import select
 
@@ -79,7 +81,8 @@ async def test_select_embedded_candidates_excludes_null(db_session):
     await repo.set_embedding(summary_id=sid_e, vector=_vec(1.0, 0.0))
     await db_session.commit()
 
-    candidates = await DigestRepository(db_session).select_embedded_candidates()
+    since = datetime.now(UTC) - timedelta(days=7)
+    candidates = await DigestRepository(db_session).select_embedded_candidates(since=since)
     # 임베딩 있는 콘텐츠만 후보 (NULL은 제외)
     assert len(candidates) == 1
     assert len(candidates[0][1]) == DIM  # (content_id, embedding)

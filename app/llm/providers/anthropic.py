@@ -1,6 +1,6 @@
-"""Anthropic(Claude) provider — 실제 SDK는 이 파일에서만 import (절대규칙 1).
+"""Anthropic(Claude) provider — 실제 SDK는 이 파일에서만 import (DESIGN §3-5).
 
-- async SDK(AsyncAnthropic)로 통일 (규칙4)
+- async SDK(AsyncAnthropic)로 통일 (DESIGN §2)
 - 강제 tool use로 구조화 출력(summary_lines/keywords) → block.input(dict) 검증
 - thinking 미사용(요약은 단순 작업 → 비용↓; Haiku는 effort/adaptive 미지원)
 - max_retries=0 → 429를 LLMRateLimitError로 띄워 워커가 full jitter로 재시도 (DESIGN §5)
@@ -12,8 +12,9 @@ from typing import Any
 
 import anthropic
 from anthropic import AsyncAnthropic
+from anthropic.types import MessageParam, TextBlockParam, ToolChoiceToolParam, ToolParam
 
-from app.llm.provider import LLMError, LLMRateLimitError
+from app.llm.provider import LLMError, LLMRateLimitError, LLMTransientError
 from app.llm.schema import LLMSummary
 
 logger = logging.getLogger("lede.llm.anthropic")
@@ -24,7 +25,7 @@ _PRICE_OUTPUT = 5.0
 _PRICE_CACHE_READ = 0.1
 
 _TOOL_NAME = "emit_summary"
-_TOOL: dict[str, Any] = {
+_TOOL: ToolParam = {
     "name": _TOOL_NAME,
     "description": "본문의 3줄 요약과 핵심 키워드를 구조화해 반환한다.",
     "input_schema": {
@@ -57,9 +58,18 @@ _SYSTEM = (
 
 
 def _to_llm_error(exc: Exception) -> LLMError:
-    """SDK 예외 → 파이프라인 예외. 429만 재시도 대상(LLMRateLimitError)."""
+    """SDK 예외 → 파이프라인 예외 (분류 기준은 app/llm/provider.py).
+
+    429 → LLMRateLimitError, 연결 실패·타임아웃·5xx → LLMTransientError,
+    그 외(400 등 요청 자체의 문제) → LLMError.
+    """
     if isinstance(exc, anthropic.RateLimitError):
         return LLMRateLimitError(str(exc))
+    # APITimeoutError는 APIConnectionError의 하위 클래스라 함께 잡힌다
+    if isinstance(exc, anthropic.APIConnectionError):
+        return LLMTransientError(f"{type(exc).__name__}: {exc}")
+    if isinstance(exc, anthropic.APIStatusError) and exc.status_code >= 500:
+        return LLMTransientError(f"{type(exc).__name__}: {exc}")
     return LLMError(f"{type(exc).__name__}: {exc}")
 
 
@@ -70,22 +80,28 @@ class AnthropicProvider:
         self._client = AsyncAnthropic(max_retries=0)
 
     async def summarize(self, *, title: str, body: str) -> LLMSummary:
+        # SDK의 TypedDict로 타입을 밝혀 둔다 — 키 이름을 틀리면 mypy가 잡는다
+        system: list[TextBlockParam] = [
+            {
+                "type": "text",
+                "text": _SYSTEM,
+                # 반복 시스템 프롬프트 캐싱(기법). 단 Haiku 최소 캐시 prefix(4096토큰)
+                # 미만이면 실제 캐시는 안 됨 → 주 비용 레버는 content_hash 캐싱.
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        messages: list[MessageParam] = [
+            {"role": "user", "content": f"제목: {title}\n\n본문:\n{body}"}
+        ]
+        tool_choice: ToolChoiceToolParam = {"type": "tool", "name": _TOOL_NAME}
         try:
             resp = await self._client.messages.create(
                 model=self._model,
                 max_tokens=1024,
-                system=[
-                    {
-                        "type": "text",
-                        "text": _SYSTEM,
-                        # 반복 시스템 프롬프트 캐싱(기법). 단 Haiku 최소 캐시 prefix(4096토큰)
-                        # 미만이면 실제 캐시는 안 됨 → 주 비용 레버는 content_hash 캐싱.
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ],
-                messages=[{"role": "user", "content": f"제목: {title}\n\n본문:\n{body}"}],
+                system=system,
+                messages=messages,
                 tools=[_TOOL],
-                tool_choice={"type": "tool", "name": _TOOL_NAME},
+                tool_choice=tool_choice,
             )
         except anthropic.APIError as exc:
             raise _to_llm_error(exc) from exc
@@ -99,6 +115,10 @@ class AnthropicProvider:
             return LLMSummary.model_validate(block.input)
         except Exception as exc:
             raise LLMError(f"invalid structured output: {exc}") from exc
+
+    async def aclose(self) -> None:
+        """워커 종료 시 SDK의 HTTP 커넥션을 닫는다."""
+        await self._client.close()
 
     def _log_usage(self, usage: Any) -> None:
         cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0

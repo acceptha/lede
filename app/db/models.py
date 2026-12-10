@@ -1,7 +1,8 @@
 """ORM 모델 — DESIGN §5 데이터 모델을 그대로 옮긴 단일 진실 공급원.
 
-idempotency의 실체인 두 제약을 처음부터 박는다 (CLAUDE.md 절대규칙 2):
-- contents.content_hash UNIQUE      → 같은 글 재요약 0회의 캐시 키
+idempotency의 실체인 제약들 (DESIGN §5):
+- contents.content_hash UNIQUE      → 본문이 같은 글 재수집·재요약 0회
+- contents.original_url UNIQUE      → 주소가 같은 글(본문만 수정된 글) 재수집 0회
 - digests (user_id, digest_date) UNIQUE → 중복 발송 0회
 """
 
@@ -54,15 +55,21 @@ class Source(Base):
 
 class Content(Base):
     __tablename__ = "contents"
+    __table_args__ = (UniqueConstraint("original_url", name="uq_contents_original_url"),)
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     source_id: Mapped[int] = mapped_column(ForeignKey("sources.id", ondelete="CASCADE"))
     title: Mapped[str] = mapped_column(Text)
     content: Mapped[str] = mapped_column(Text)
+    # 정규화된 URL(app/collect/urls.py). UNIQUE — 주소가 같으면 같은 글
     original_url: Mapped[str] = mapped_column(Text)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # 본문 해시 — 중복 차단 + 요약 캐시 키 (절대규칙 2)
+    # 본문 해시 — 중복 차단 + 요약 캐시 키 (DESIGN §5)
     content_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    # 수집 시각. 피드에 발행일이 없는 글(published_at NULL)의 후보 기간 판정에 쓴다
+    collected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
     source: Mapped[Source] = relationship(back_populates="contents")
     summary: Mapped["Summary | None"] = relationship(back_populates="content", uselist=False)
@@ -78,7 +85,7 @@ class Summary(Base):
     summary: Mapped[str] = mapped_column(Text)
     # 정규화된 canonical 키워드 배열 (DESIGN §5 — 필요 시 GIN 인덱스)
     keywords: Mapped[list[str]] = mapped_column(JSONB, default=list)
-    # 글자수 ÷ 분당 속도로 직접 계산 (LLM에 묻지 않음, 절대규칙 3). 단위: 분
+    # 글자수 ÷ 분당 속도로 직접 계산 (LLM에 묻지 않음, DESIGN §5). 단위: 분
     reading_time: Mapped[int | None] = mapped_column(Integer)
     # 의미 임베딩 (V3 벡터 방향). NULL이면 embed_pending 대상. pgvector 코사인 거리로 검색
     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM))
@@ -111,7 +118,7 @@ class UserEvent(Base):
 
 class Digest(Base):
     __tablename__ = "digests"
-    # 발송 idempotency의 실체 (절대규칙 2)
+    # 발송 idempotency의 실체 (DESIGN §5)
     __table_args__ = (UniqueConstraint("user_id", "digest_date", name="uq_user_digest_date"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -140,7 +147,9 @@ class DeadLetter(Base):
     """N회 실패한 작업 기록 (DESIGN §5 dead-letter). 대상당 1행, attempts 누적.
 
     attempts >= 임계값이면 select_pending에서 제외(park) → 무한 재시도 방지.
-    content_id는 콘텐츠 단위 실패용(요약). job 단위 실패는 NULL 가능.
+    content_id는 콘텐츠 단위 실패용(요약). 현재 NULL로 기록하는 경로는 없다 —
+    Postgres UNIQUE는 NULL끼리를 서로 다른 값으로 보므로, job 단위 실패(NULL)를
+    기록하게 되면 "대상당 1행"이 깨진다(그때 NULLS NOT DISTINCT로 바꿀 것).
     """
 
     __tablename__ = "dead_letters"

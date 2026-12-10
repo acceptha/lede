@@ -22,11 +22,11 @@
 |------|-----|
 | 커밋 | 기능 단위 conventional commits, 증분 개발 (`git log --oneline`) |
 | 이메일 발송 | 렌더링·발송 idempotency·재시도까지 구현. **실 sender(SES)는 미구현** — 현재 `FakeEmailSender` |
-| 테스트 | **61개** (단위 54 + 통합 7), CI에서 자동 실행 |
+| 테스트 | **119개** (단위 93 + 통합 26), CI에서 자동 실행. 잡 본체의 실패 처리는 실 DB 통합 테스트로 검증 |
 | CI | GitHub Actions 2잡(unit·integration) 녹색 |
 | LLM 비용(테스트) | **$0** — 가짜 provider 주입, 실 호출 0회 |
 | LLM 비용(운영) | **$0** — 로컬 모델(Ollama) 또는 저비용 API 선택 |
-| 재현성 | `docker compose up` 한 줄 = 마이그레이션·seed·스케줄러·워커 자동 |
+| 재현성 | `docker compose up` 한 줄 = 마이그레이션·seed·스케줄러·워커 자동. 의존성은 `uv.lock` 고정 |
 
 ---
 
@@ -48,7 +48,7 @@
 
 ### ④ dead-letter "retry-then-park"
 - 실패한 요약을 `dead_letters`에 upsert(attempts 누적), N회 초과 시 **park**(재시도 제외)해 무한 루프 방지.
-- 일시적 실패는 재실행으로 자가 치유, 영구 실패는 기록+격리. `GET /dead-letters`로 관측.
+- 일시 장애(연결 실패·타임아웃·5xx)는 dead-letter에 쌓지 않고 다음 실행으로 미뤄 자가 치유, 영구 오류만 기록+격리. `GET /dead-letters`로 관측, `DELETE /dead-letters/{id}`로 park 해제.
 
 ### ⑤ 관측 = 구조화 로그 + 작업 결과 테이블 (Flower 없이)
 - stdlib JSON 포매터로 `lede.*` 로그를 stdout에 (비용·토큰·잡 결과 파싱 가능).
