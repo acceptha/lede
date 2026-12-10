@@ -41,6 +41,29 @@ class JobQueue(Protocol):
     async def enqueue_job(self, function: str, *args: Any, **kwargs: Any) -> Any: ...
 
 
+def pipeline_job_id(digest_date: str) -> str:
+    """스케줄러가 거는 run_pipeline 잡의 Arq job id — 날짜에서 정해진다.
+
+    id 없이 걸면 Arq가 매번 새 id(uuid)를 만들어, 스케줄러가 같은 날짜를 두 번 enqueue하면
+    같은 날짜의 파이프라인이 큐에 두 개 쌓인다. 스케줄러는 worker 컨테이너 안에서 도는
+    프로세스라(DESIGN §2), worker 컨테이너를 둘 띄우면 스케줄러도 둘이 된다.
+
+    Arq 0.28 동작(arq/connections.py ArqRedis.enqueue_job): 같은 id의 잡 키
+    (arq:job:<id> — 대기·실행·재시도 중, 기본 만료 24시간) 또는 결과 키(arq:result:<id>)가
+    있으면 넣지 않고 None을 돌려준다. run_pipeline은 결과를 워커 기본값(keep_result
+    3600초, arq/worker.py)만큼 남기므로, 이 id는 잡이 끝난 뒤에도 1시간 동안 잠긴다.
+    다이제스트 잡과 달리 그대로 둔다 — 여기서는 그 1시간이 필요하다: 스케줄러가 그날
+    분을 거는 시간은 예정 시각부터 misfire grace(3600초)까지뿐이고, 결과는 잡이 "끝난" 뒤
+    1시간 남으므로 먼저 걸린 잡이 금방 끝나도 그 구간을 전부 덮는다.
+
+    수동 재실행은 막지 않는다. 사람이 거는 run_pipeline은 이 id를 쓰지 않으므로(id 없이
+    걸면 uuid) 언제든 큐에 들어간다 — 원인을 고친 뒤 같은 날짜를 다시 돌리는 정당한
+    재실행이다. 그때 스케줄 실행과 겹쳐도 LLM을 두 번 부르지 않게 하는 것은 요약 단계의
+    락(app/summarize/repository.py summarize_run_lock)이다.
+    """
+    return f"pipeline:{digest_date}"
+
+
 async def enqueue_daily_pipeline(
     queue: JobQueue, settings: Settings, *, now: datetime | None = None
 ) -> str:
@@ -55,12 +78,15 @@ async def enqueue_daily_pipeline(
     now는 테스트용 주입(aware datetime)이고, 운영에서는 비워 둬 실제 현재 시각을 쓴다.
     """
     digest_date = today_in(settings.schedule_timezone, now=now).isoformat()
-    job = await queue.enqueue_job(PIPELINE_JOB_NAME, digest_date)
-    logger.info(
-        "run_pipeline enqueued (job_id=%s, digest_date=%s)",
-        job.job_id if job else None,
-        digest_date,
-    )
+    job_id = pipeline_job_id(digest_date)
+    job = await queue.enqueue_job(PIPELINE_JOB_NAME, digest_date, _job_id=job_id)
+    if job is None:
+        # 같은 날짜의 스케줄 실행이 이미 큐에 있거나 방금 끝났다 (pipeline_job_id 주석)
+        logger.info(
+            "run_pipeline already queued, skipped (job_id=%s, digest_date=%s)", job_id, digest_date
+        )
+    else:
+        logger.info("run_pipeline enqueued (job_id=%s, digest_date=%s)", job_id, digest_date)
     return digest_date
 
 

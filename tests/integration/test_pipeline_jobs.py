@@ -4,10 +4,12 @@ DESIGN §5·§9가 약속하는 동작을 실제 Postgres + 가짜 provider로 �
 건별 커밋, 오류 종류별 처리(dead-letter vs 미루기), 소스 격리, 재실행 시 재발송 0회.
 """
 
+import asyncio
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.collect.pipeline import CollectSummary, collect_all_sources
 from app.collect.repository import SourceFeed, list_source_feeds
@@ -37,6 +39,7 @@ from app.summarize.pipeline import (
     SummarizeResult,
     summarize_pending_contents,
 )
+from app.summarize.repository import SUMMARIZE_LOCK_KEY
 from tests.integration.conftest import capture_statements
 from tests.integration.test_db_embedding import _vec
 
@@ -137,8 +140,18 @@ class FailingSender:
 # 적어 두고, 그 값 자체를 시험하는 테스트만 덮어쓴다.
 
 
+RETRY_INTERVAL = timedelta(hours=12)
+# 다음 스케줄 실행(하루 뒤)을 흉내 낼 때 더하는 값 — 재시도 간격보다 길다
+NEXT_RUN = timedelta(hours=24)
+
+
 async def _summarize(session, provider, **overrides) -> SummarizeResult:
-    params: dict = dict(chars_per_min=500, deadletter_max_attempts=3)
+    params: dict = dict(
+        chars_per_min=500,
+        deadletter_max_attempts=3,
+        deadletter_retry_interval=RETRY_INTERVAL,
+        now=NOW,
+    )
     params.update(overrides)
     return await summarize_pending_contents(session, provider, **params)
 
@@ -230,13 +243,16 @@ async def test_permanent_error_is_dead_lettered_and_others_continue(db_session, 
 async def test_repeated_permanent_error_parks_content(db_session):
     """같은 글이 임계 횟수만큼 실패하면 park → 더는 LLM을 부르지 않는다."""
     await _seed_contents(db_session, 1)
-    for _ in range(2):
+    for day in range(2):  # 실패는 실행 단위로 센다 → 하루 간격의 두 실행
         provider = ScriptedProvider([LLMError("bad")])
-        await _summarize(db_session, provider, deadletter_max_attempts=2)
+        await _summarize(db_session, provider, deadletter_max_attempts=2, now=NOW + day * NEXT_RUN)
         assert provider.call_count == 1
 
+    # park는 시간이 지나도 풀리지 않는다 — 간격이 한참 지난 뒤에도 부르지 않는다
     parked = ScriptedProvider([])
-    result = await _summarize(db_session, parked, deadletter_max_attempts=2)
+    result = await _summarize(
+        db_session, parked, deadletter_max_attempts=2, now=NOW + 30 * NEXT_RUN
+    )
     assert parked.call_count == 0
     assert result.summarized == 0
 
@@ -244,10 +260,13 @@ async def test_repeated_permanent_error_parks_content(db_session):
 async def test_deleting_dead_letter_unparks_content_for_next_run(db_session, verify_session):
     """park된 글의 dead-letter를 지우면(DELETE /dead-letters/{id}) 다음 실행이 다시 시도한다."""
     ids = await _seed_contents(db_session, 1)
-    for _ in range(2):
-        await _summarize(db_session, ScriptedProvider([LLMError("bad")]), deadletter_max_attempts=2)
+    last_failure = NOW + NEXT_RUN
+    for now in (NOW, last_failure):
+        await _summarize(
+            db_session, ScriptedProvider([LLMError("bad")]), deadletter_max_attempts=2, now=now
+        )
     parked = ScriptedProvider([])
-    await _summarize(db_session, parked, deadletter_max_attempts=2)
+    await _summarize(db_session, parked, deadletter_max_attempts=2, now=last_failure)
     assert parked.call_count == 0  # 전제: 지금은 park 상태
 
     dead_letters = SqlDeadLetterRepository(db_session)
@@ -257,8 +276,9 @@ async def test_deleting_dead_letter_unparks_content_for_next_run(db_session, ver
     await db_session.commit()
     assert await _count(verify_session, DeadLetter) == 0
 
+    # 마지막 실패와 같은 시각에 돌린다 — 간격을 기다리지 않고 바로 대상이 된다
     retried = ScriptedProvider([])
-    result = await _summarize(db_session, retried, deadletter_max_attempts=2)
+    result = await _summarize(db_session, retried, deadletter_max_attempts=2, now=last_failure)
     assert retried.call_count == 1  # 풀린 글을 다시 LLM에 보낸다
     assert result.summarized == 1
     assert set(await verify_session.scalars(select(Summary.content_id))) == {ids[0]}
@@ -332,6 +352,252 @@ async def test_rate_limit_stops_batch_and_keeps_progress(db_session):
     await db_session.rollback()
     assert await _count(db_session, Summary) == 1  # 진행분은 커밋돼 있다
     assert await _count(db_session, DeadLetter) == 0
+
+
+# --- 요약: dead-letter attempts는 실행 단위로 센다 ----------------------------
+
+
+async def _dead_letter_rows(session) -> list[tuple[int, int]]:
+    """(content_id, attempts) — 커밋된 것만 보려면 verify_session을 넘긴다."""
+    rows = await session.execute(
+        select(DeadLetter.content_id, DeadLetter.attempts).order_by(DeadLetter.content_id)
+    )
+    return [tuple(r) for r in rows.all()]
+
+
+async def test_job_retry_after_429_does_not_burn_dead_letter_attempts(db_session, verify_session):
+    """429로 잡이 곧바로 다시 돌아도, 방금 실패한 글은 다시 부르지 않는다.
+
+    예전 동작: 글 A가 영구 오류(attempts=1) → 뒤의 글이 429 → 잡 재시도가 처음부터 다시
+    돌며 A를 또 불러 attempts=2, 3 … 한 번의 스케줄 실행 안에서 park됐다.
+    """
+    ids = await _seed_contents(db_session, 3)
+    first = ScriptedProvider([LLMError("bad output"), "ok", LLMRateLimitError("429")])
+    result = await _summarize(db_session, first)
+    assert (result.failed, result.summarized, result.rate_limited) == (1, 1, True)
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 1)]
+
+    # Arq Retry: 몇 초 뒤 같은 잡이 처음부터 다시 돈다. 또 429면 그다음 재시도도.
+    retry = ScriptedProvider([LLMRateLimitError("429")])
+    result = await _summarize(db_session, retry, now=NOW + timedelta(seconds=2))
+    assert retry.call_count == 1  # 429로 못 끝낸 글(ids[2])만 불렀다 — A는 부르지 않았다
+    assert result.rate_limited is True
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 1)]  # attempts 그대로
+
+    last_retry = ScriptedProvider([])
+    result = await _summarize(db_session, last_retry, now=NOW + timedelta(minutes=30))
+    assert last_retry.call_count == 1  # 이번에도 ids[2]만
+    assert (result.summarized, result.failed) == (1, 0)
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 1)]
+    assert set(await verify_session.scalars(select(Summary.content_id))) == {ids[1], ids[2]}
+
+
+async def test_dead_lettered_content_is_retried_once_the_interval_has_passed(
+    db_session, verify_session
+):
+    """간격이 지나면(다음 스케줄 실행) 다시 시도한다 — 글이 영영 숨지 않는다.
+
+    경계: 마지막 실패로부터 정확히 간격만큼 지난 시점부터 대상이다.
+    """
+    ids = await _seed_contents(db_session, 1)
+    await _summarize(db_session, ScriptedProvider([LLMError("bad")]))
+
+    just_before = ScriptedProvider([])
+    await _summarize(db_session, just_before, now=NOW + RETRY_INTERVAL - timedelta(seconds=1))
+    assert just_before.call_count == 0
+
+    second_failure = NOW + RETRY_INTERVAL
+    still_bad = ScriptedProvider([LLMError("bad again")])
+    await _summarize(db_session, still_bad, now=second_failure)
+    assert still_bad.call_count == 1
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 2)]  # 실행 2번 = attempts 2
+
+    # 두 번째 실패 시각부터 다시 간격을 잰다
+    too_soon = ScriptedProvider([])
+    await _summarize(db_session, too_soon, now=second_failure + timedelta(hours=1))
+    assert too_soon.call_count == 0
+
+    next_day = ScriptedProvider([])
+    result = await _summarize(db_session, next_day, now=second_failure + NEXT_RUN)
+    assert (next_day.call_count, result.summarized) == (1, 1)
+
+
+async def test_zero_retry_interval_retries_on_every_run(db_session, verify_session):
+    """간격 0 = 예전 동작. 같은 시각의 재실행도 다시 부른다(값이 본체까지 전달되는지)."""
+    ids = await _seed_contents(db_session, 1)
+    for _ in range(2):
+        await _summarize(
+            db_session, ScriptedProvider([LLMError("bad")]), deadletter_retry_interval=timedelta(0)
+        )
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 2)]
+
+
+async def test_unpark_makes_content_eligible_inside_the_retry_interval(db_session, verify_session):
+    """DELETE /dead-letters/{id}는 park뿐 아니라 재시도 간격도 푼다 — 바로 다음 실행의 대상."""
+    ids = await _seed_contents(db_session, 1)
+    await _summarize(db_session, ScriptedProvider([LLMError("bad")]))
+    waiting = ScriptedProvider([])
+    await _summarize(db_session, waiting, now=NOW + timedelta(minutes=1))
+    assert waiting.call_count == 0  # 전제: 간격 안이라 건너뛴다
+
+    dead_letters = SqlDeadLetterRepository(db_session)
+    (row,) = await dead_letters.list()
+    assert await dead_letters.delete(row.id) is True
+    await db_session.commit()
+
+    retried = ScriptedProvider([])
+    result = await _summarize(db_session, retried, now=NOW + timedelta(minutes=2))
+    assert retried.call_count == 1
+    assert result.summarized == 1
+    assert set(await verify_session.scalars(select(Summary.content_id))) == {ids[0]}
+
+
+# --- 요약: 성공하면 dead-letter를 지운다 --------------------------------------
+
+
+async def test_successful_summary_clears_its_dead_letter(db_session, verify_session):
+    """한 번 실패했다가 나중에 성공한 글 — GET /dead-letters에 해결된 실패가 남지 않는다.
+
+    다른 글의 dead-letter는 건드리지 않는다(여전히 실패 중인 글).
+    """
+    ids = await _seed_contents(db_session, 2)
+    bad = LLMError("bad output")
+    await _summarize(db_session, ScriptedProvider([bad, bad]))
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 1), (ids[1], 1)]
+
+    result = await _summarize(db_session, ScriptedProvider(["ok", bad]), now=NOW + NEXT_RUN)
+
+    assert (result.summarized, result.failed) == (1, 1)
+    assert await _dead_letter_rows(verify_session) == [(ids[1], 2)]
+    assert set(await verify_session.scalars(select(Summary.content_id))) == {ids[0]}
+
+
+async def test_dead_letter_is_cleared_in_the_same_transaction_as_the_summary(
+    db_session, verify_session, monkeypatch
+):
+    """요약 저장과 dead-letter 삭제는 한 커밋에 실린다.
+
+    따로 커밋하면 그 사이에 죽었을 때 "요약은 있는데 실패 기록도 남은" 상태가 된다.
+    요약 직후의 커밋을 실패시켜 둘 다 남지 않는지(요약 없음 + dead-letter 그대로) 본다.
+    """
+    ids = await _seed_contents(db_session, 1)
+    await _summarize(db_session, ScriptedProvider([LLMError("bad")]))
+
+    real_commit = db_session.commit
+    commits = 0
+
+    async def commit_fails_on_summary() -> None:
+        nonlocal commits
+        commits += 1
+        if commits == 2:  # 1: 읽기 트랜잭션 닫기, 2: 요약 + dead-letter 삭제
+            raise RuntimeError("connection lost at commit")
+        await real_commit()
+
+    monkeypatch.setattr(db_session, "commit", commit_fails_on_summary)
+    with pytest.raises(RuntimeError):
+        await _summarize(db_session, ScriptedProvider([]), now=NOW + NEXT_RUN)
+    await db_session.rollback()
+
+    assert await _count(verify_session, Summary) == 0
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 1)]
+
+
+# --- 요약: 겹친 실행 ---------------------------------------------------------
+
+
+class GatedProvider(ScriptedProvider):
+    """첫 호출에서 멈춰 서서, 테스트가 풀어 줄 때까지 기다린다.
+
+    "한 실행이 LLM을 기다리는 동안 다른 실행이 들어온다"를 타이밍에 기대지 않고 만든다.
+    """
+
+    def __init__(self, script: list) -> None:
+        super().__init__(script)
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+        self.started.set()
+        await self.release.wait()
+        return await super().summarize(title=title, body=body)
+
+
+async def test_overlapping_runs_call_llm_once_per_content(db_session, db_engine, verify_session):
+    """요약 실행 둘이 겹쳐도 LLM 호출은 글 수만큼뿐이다 — 늦게 온 실행은 건너뛰었다고 알린다.
+
+    예전 동작: 두 실행이 같은 "요약 없는 글" 4건을 읽어 LLM을 8번 불렀다(행은 UNIQUE가
+    4건으로 막았지만 비용은 두 번).
+    """
+    ids = await _seed_contents(db_session, 4)
+    provider = GatedProvider([])  # 두 실행이 같은 provider를 쓴다 → 호출 수의 합을 센다
+
+    async def second_run() -> SummarizeResult:
+        await provider.started.wait()  # 첫 실행이 첫 글의 LLM을 기다리는 중
+        async with AsyncSession(db_engine, expire_on_commit=False) as other:
+            try:
+                return await _summarize(other, provider)
+            finally:
+                provider.release.set()
+
+    first, second = await asyncio.gather(_summarize(db_session, provider), second_run())
+
+    assert provider.call_count == 4  # 글 4건 = 호출 4번
+    assert first == SummarizeResult(summarized=4)
+    assert second == SummarizeResult(skipped_concurrent=True)
+    assert set(await verify_session.scalars(select(Summary.content_id))) == set(ids)
+
+    # 락은 실행이 끝나면 풀린다 — 뒤이은 실행은 정상적으로 돈다(할 일이 없을 뿐)
+    later = await _summarize(db_session, ScriptedProvider([]))
+    assert later == SummarizeResult()
+
+
+async def test_run_after_a_crashed_run_is_not_locked_out(db_session, db_engine):
+    """실행이 예외로 죽어도 락이 남지 않는다 — 다음 실행(다른 세션)이 이어서 처리한다."""
+    await _seed_contents(db_session, 2)
+    with pytest.raises(RuntimeError):
+        await _summarize(db_session, ScriptedProvider(["ok", RuntimeError("worker killed")]))
+    await db_session.rollback()
+
+    async with AsyncSession(db_engine, expire_on_commit=False) as other:
+        rerun = ScriptedProvider([])
+        result = await _summarize(other, rerun)
+    assert result == SummarizeResult(summarized=1)
+    assert rerun.call_count == 1
+
+
+async def test_lock_is_released_explicitly_on_a_pooled_connection(
+    db_session, db_engine, verify_session
+):
+    """풀을 쓰는 엔진(운영과 같은 구성)에서도 실행이 끝나면 락이 풀린다.
+
+    세션 수준 advisory lock은 커넥션이 살아 있는 한 남는다. 테스트 엔진은 NullPool이라
+    커넥션을 닫으면서 락도 사라져, unlock을 빼먹어도 위 테스트들은 통과한다. 운영 엔진은
+    커넥션을 풀에 돌려줄 뿐 닫지 않으므로, 여기서는 풀 엔진을 따로 만들어 "커넥션이
+    살아 있는데도 다른 커넥션이 락을 잡을 수 있는가"로 확인한다. 정상 종료와 예외 둘 다.
+    """
+    await _seed_contents(db_session, 2)
+    pooled = create_async_engine(db_engine.url, pool_size=2, max_overflow=0)
+
+    async def lock_is_free() -> bool:
+        key = {"key": SUMMARIZE_LOCK_KEY}
+        free = await verify_session.scalar(text("SELECT pg_try_advisory_lock(:key)"), key)
+        if free:
+            await verify_session.execute(text("SELECT pg_advisory_unlock(:key)"), key)
+        return bool(free)
+
+    try:
+        async with AsyncSession(pooled, expire_on_commit=False) as session:
+            with pytest.raises(RuntimeError):
+                await _summarize(session, ScriptedProvider(["ok", RuntimeError("boom")]))
+            await session.rollback()
+            assert pooled.pool.checkedin() >= 1  # 전제: 락을 쥐었던 커넥션은 풀에 살아 있다
+            assert await lock_is_free()
+
+            result = await _summarize(session, ScriptedProvider([]))
+            assert result == SummarizeResult(summarized=1)
+            assert await lock_is_free()
+    finally:
+        await pooled.dispose()
 
 
 # --- 수집: 소스 격리 + 소스별 재시도 -----------------------------------------
@@ -746,7 +1012,9 @@ async def _send(session, sender, **overrides) -> DigestResult:
         sender=sender,
         user_email=EMAIL,
         digest_date=TODAY,
-        now=NOW,
+        clock=lambda: NOW,
+        # UTC로 두면 후보 기간의 시작이 (TODAY - candidate_days) 0시 UTC = NOW - candidate_days다
+        timezone="UTC",
         strategy="jaccard",
         top_n=5,
         candidate_days=7,
@@ -890,6 +1158,288 @@ async def test_top_n_selection_order_and_score_snapshot(db_session, verify_sessi
     assert [r.content_id for r in rows] == [full, two_thirds, half_new, half_old, third]
     assert [r.score for r in rows] == pytest.approx([1.0, 2 / 3, 0.5, 0.5, 1 / 3])
     assert dropped not in {r.content_id for r in rows}  # 동점에서 더 오래된 글이 밀린다
+
+
+# --- 다이제스트: 유저별 직렬화 (겹쳐 도는 실행) -------------------------------
+# 두 세션(=두 커넥션)으로 본체를 동시에 돌린다. 한 세션으로는 겹침을 만들 수 없다.
+# 결과는 verify_session(별도 커넥션, 커밋된 것만 보임)으로 확인한다.
+
+
+class SlowSender:
+    """발송에 시간이 걸리는 sender. 그 사이에 다른 실행이 끼어들 틈을 만든다.
+
+    락이 없으면 두 실행이 모두 "pending"을 보고 여기까지 와서 sent가 2건이 된다.
+    """
+
+    def __init__(self, delay: float = 0.2) -> None:
+        self.sent: list[str] = []
+        self._delay = delay
+
+    async def send(self, *, to: str, subject: str, text: str, html: str | None = None) -> None:
+        await asyncio.sleep(self._delay)
+        self.sent.append(subject)
+
+
+async def _send_concurrently(db_engine, sender, *overrides_per_run: dict) -> list:
+    """실행마다 세션을 따로 열어 build_and_send를 동시에 돌린다. 예외도 결과로 돌려준다."""
+    maker = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def run(overrides: dict):
+        async with maker() as session:
+            return await _send(session, sender, **overrides)
+
+    return await asyncio.gather(*(run(o) for o in overrides_per_run), return_exceptions=True)
+
+
+async def _digest_rows(verify_session) -> list[tuple]:
+    rows = await verify_session.execute(
+        select(Digest.digest_date, Digest.status).order_by(Digest.digest_date)
+    )
+    return [tuple(r) for r in rows]
+
+
+async def test_overlapping_sends_of_a_pending_digest_send_once(
+    db_session, db_engine, verify_session
+):
+    """발송 실패로 pending이 남은 뒤, 같은 날짜의 실행 두 개가 겹쳐도 메일은 한 통.
+
+    (user_id, digest_date) UNIQUE는 "두 번째 행"만 막는다. 이미 있는 pending 행을 둘이
+    함께 읽고 함께 보내는 것은 막지 못한다 — 유저별 락이 막는다.
+    """
+    await _seed_summarized(db_session, keywords=["docker"], key="m", published_at=NOW)
+    await _seed_user(db_session, ["docker"])
+    with pytest.raises(EmailError):
+        await _send(db_session, FailingSender())
+    await db_session.rollback()
+    sender = SlowSender()
+
+    results = await _send_concurrently(db_engine, sender, {}, {})
+
+    assert sorted(r.status for r in results) == ["already_sent", "sent"]
+    assert len(sender.sent) == 1
+    assert await _digest_rows(verify_session) == [(TODAY, "sent")]
+
+
+async def test_overlapping_first_builds_for_same_date_do_not_raise(
+    db_session, db_engine, verify_session
+):
+    # 둘 다 "그날 다이제스트 없음"에서 출발. 락이 없으면 진 쪽이 UNIQUE 위반(IntegrityError)
+    # 으로 죽는다 — 진 쪽도 정상 결과(already_sent)로 끝나야 한다.
+    await _seed_summarized(db_session, keywords=["docker"], key="m", published_at=NOW)
+    await _seed_user(db_session, ["docker"])
+    sender = SlowSender()
+
+    results = await _send_concurrently(db_engine, sender, {}, {})
+
+    assert sorted(r.status for r in results) == ["already_sent", "sent"]  # 예외 없음
+    assert len({r.digest_id for r in results}) == 1  # 같은 다이제스트를 가리킨다
+    assert len(sender.sent) == 1
+    assert await _digest_rows(verify_session) == [(TODAY, "sent")]
+
+
+async def test_overlapping_builds_for_different_dates_do_not_share_items(
+    db_session, db_engine, verify_session
+):
+    # 날짜가 다르면 digests 행도 달라 행 락·UNIQUE로는 겹침을 알 수 없다. 락이 없으면 둘 다
+    # 상대의 커밋 전 digest_items를 못 보고 같은 글을 골라, 같은 글이 메일 두 통에 실린다.
+    ids = [
+        await _seed_summarized(db_session, keywords=["docker"], key=key, published_at=NOW)
+        for key in ("a", "b")
+    ]
+    await _seed_user(db_session, ["docker"])
+    sender = SlowSender()
+    yesterday = TODAY - timedelta(days=1)
+
+    results = await _send_concurrently(db_engine, sender, {}, {"digest_date": yesterday})
+
+    # 먼저 락을 잡은 쪽이 두 글을 모두 가져가고, 나중 쪽은 남은 후보가 없다
+    assert sorted(r.status for r in results) == ["sent", "skipped_no_items"]
+    assert len(sender.sent) == 1
+    listed = list(await verify_session.scalars(select(DigestItem.content_id)))
+    assert sorted(listed) == sorted(ids)  # 글마다 정확히 한 번
+
+
+# --- 다이제스트: 밀린 pending · 빈 다이제스트 · 후보 기간 기준 -----------------
+
+
+class FlakySender:
+    """정해진 순번의 발송만 실패한다(1부터). 성공한 발송의 제목을 순서대로 적어 둔다."""
+
+    def __init__(self, *, fail_on: set[int]) -> None:
+        self.sent: list[str] = []
+        self._fail_on = fail_on
+        self._calls = 0
+
+    async def send(self, *, to: str, subject: str, text: str, html: str | None = None) -> None:
+        self._calls += 1
+        if self._calls in self._fail_on:
+            raise EmailError("smtp down")
+        self.sent.append(subject)
+
+
+async def _leave_pending_digest(session, *, digest_date: date, key: str) -> int:
+    """digest_date에 "발송이 끝내 실패한" 다이제스트를 남긴다. 담긴 글의 id를 돌려준다."""
+    published = datetime.combine(digest_date, datetime.min.time(), tzinfo=UTC)
+    content_id = await _seed_summarized(
+        session, keywords=["docker"], key=key, published_at=published
+    )
+    await session.commit()
+    with pytest.raises(EmailError):
+        await _send(session, FailingSender(), digest_date=digest_date)
+    await session.rollback()
+    return content_id
+
+
+async def test_leftover_pending_digest_is_resent_before_todays(db_session, verify_session):
+    """어제 발송이 끝내 실패한 다이제스트는 오늘 실행이 먼저 다시 보낸다.
+
+    그 글들은 "이미 수록됨"이라 오늘의 후보에서 빠진다 — 다시 보내지 않으면 어느 메일에도
+    실리지 않는다. 다시 보내는 것은 어제 고른 항목 그대로이고(스냅샷), 날짜도 어제다.
+    """
+    await _seed_user(db_session, ["docker"])
+    yesterday = TODAY - timedelta(days=1)
+    old = await _leave_pending_digest(db_session, digest_date=yesterday, key="old")
+    new = await _seed_summarized(db_session, keywords=["docker"], key="new", published_at=NOW)
+    await db_session.commit()
+    sender = FakeEmailSender()
+
+    result = await _send(db_session, sender)
+
+    assert (result.status, result.items, result.resent) == ("sent", 1, 1)
+    assert result.as_dict()["resent"] == 1
+    assert [m.subject for m in sender.sent] == [
+        "[lede] 2026-12-09 다이제스트 (1건)",  # 오래된 것부터
+        "[lede] 2026-12-10 다이제스트 (1건)",
+    ]
+    assert await _digest_rows(verify_session) == [(yesterday, "sent"), (TODAY, "sent")]
+    rows = await verify_session.execute(
+        select(Digest.digest_date, DigestItem.content_id)
+        .join(DigestItem, DigestItem.digest_id == Digest.id)
+        .order_by(Digest.digest_date)
+    )
+    assert [tuple(r) for r in rows] == [(yesterday, old), (TODAY, new)]  # 하루 한 통, 항목 그대로
+
+
+@pytest.mark.parametrize(("age_days", "resent"), [(7, True), (8, False)])
+async def test_leftover_pending_is_resent_only_within_candidate_days(
+    db_session, verify_session, age_days, resent
+):
+    # 다시 보내는 범위는 후보 기간과 같다(candidate_days=7). 그보다 오래된 pending은
+    # 보내지 않고 그대로 둔다 — 몇 주 전 날짜의 메일이 갑자기 도착하지 않게.
+    await _seed_user(db_session, ["docker"])
+    old_date = TODAY - timedelta(days=age_days)
+    await _leave_pending_digest(db_session, digest_date=old_date, key="old")
+    sender = FakeEmailSender()
+
+    result = await _send(db_session, sender, candidate_days=7)
+
+    assert result.status == "skipped_no_items"  # 오늘 새로 실을 글은 없다
+    assert len(sender.sent) == (1 if resent else 0)
+    assert await _digest_rows(verify_session) == [(old_date, "sent" if resent else "pending")]
+
+
+async def test_resent_leftover_is_not_sent_again_when_todays_send_fails(db_session, verify_session):
+    # 밀린 것은 보내자마자 sent로 커밋한다. 뒤이은 오늘 발송이 실패해 잡이 재시도돼도
+    # 밀린 것을 한 번 더 보내지 않는다.
+    await _seed_user(db_session, ["docker"])
+    yesterday = TODAY - timedelta(days=1)
+    await _leave_pending_digest(db_session, digest_date=yesterday, key="old")
+    await _seed_summarized(db_session, keywords=["docker"], key="new", published_at=NOW)
+    await db_session.commit()
+    sender = FlakySender(fail_on={2})
+
+    with pytest.raises(EmailError):
+        await _send(db_session, sender)
+    await db_session.rollback()
+    assert await _digest_rows(verify_session) == [(yesterday, "sent"), (TODAY, "pending")]
+
+    result = await _send(db_session, sender)  # 잡 재시도
+
+    assert (result.status, result.resent) == ("sent", None)
+    assert sender.sent == [
+        "[lede] 2026-12-09 다이제스트 (1건)",
+        "[lede] 2026-12-10 다이제스트 (1건)",
+    ]
+
+
+async def test_empty_pending_digest_is_deleted_instead_of_sent(db_session, verify_session):
+    """항목이 모두 사라진 pending 다이제스트는 "(0건)" 메일로 나가지 않는다.
+
+    글이 삭제되면 digest_items가 CASCADE로 함께 사라진다. 빈 다이제스트는 지우고, 그 날짜는
+    "아직 안 만듦"으로 돌아가 선정부터 다시 한다.
+    """
+    await _seed_user(db_session, ["docker"])
+    gone = await _leave_pending_digest(db_session, digest_date=TODAY, key="gone")
+    await db_session.execute(Content.__table__.delete().where(Content.id == gone))
+    await db_session.commit()
+    sender = FakeEmailSender()
+
+    result = await _send(db_session, sender)
+
+    assert result == DigestResult(status="skipped_no_items")
+    assert sender.sent == []
+    assert await _digest_rows(verify_session) == []  # sent로 남지 않는다
+
+    # 같은 날 뒤늦게 글이 들어오면 그 날짜의 다이제스트를 새로 만든다 (하루 한 통은 그대로)
+    late = await _seed_summarized(db_session, keywords=["docker"], key="late", published_at=NOW)
+    await db_session.commit()
+    again = await _send(db_session, sender)
+    assert (again.status, again.items) == ("sent", 1)
+    assert [m.subject for m in sender.sent] == ["[lede] 2026-12-10 다이제스트 (1건)"]
+    assert list(await verify_session.scalars(select(DigestItem.content_id))) == [late]
+
+
+async def test_empty_leftover_digest_is_deleted_and_todays_still_goes_out(
+    db_session, verify_session
+):
+    await _seed_user(db_session, ["docker"])
+    yesterday = TODAY - timedelta(days=1)
+    gone = await _leave_pending_digest(db_session, digest_date=yesterday, key="gone")
+    await db_session.execute(Content.__table__.delete().where(Content.id == gone))
+    await _seed_summarized(db_session, keywords=["docker"], key="new", published_at=NOW)
+    await db_session.commit()
+    sender = FakeEmailSender()
+
+    result = await _send(db_session, sender)
+
+    assert (result.status, result.resent) == ("sent", None)
+    assert [m.subject for m in sender.sent] == ["[lede] 2026-12-10 다이제스트 (1건)"]
+    assert await _digest_rows(verify_session) == [(TODAY, "sent")]
+
+
+async def test_candidate_window_is_anchored_to_digest_date_not_run_time(db_session):
+    # 지난 날짜를 다시 돌리면 "그 날짜 기준 최근 N일"로 고른다. 실행 시각 기준이었다면
+    # 10일 전 글은 어느 날짜로 돌려도 후보 기간(7일) 밖이다.
+    old = await _seed_summarized(
+        db_session, keywords=["docker"], key="old", published_at=NOW - timedelta(days=10)
+    )
+    await _seed_user(db_session, ["docker"])
+    sender = FakeEmailSender()
+
+    today = await _send(db_session, sender)  # 오늘 기준: 10일 전 글은 기간 밖
+    past = await _send(db_session, sender, digest_date=TODAY - timedelta(days=5))
+
+    assert today.status == "skipped_no_items"
+    assert (past.status, past.items) == ("sent", 1)
+    assert list(await db_session.scalars(select(DigestItem.content_id))) == [old]
+
+
+async def test_sent_at_is_taken_after_the_send_returns(db_session, verify_session):
+    # 잡 시작 시각을 찍으면 발송에 걸린 시간만큼 이르다. clock은 발송 뒤에 불려야 한다.
+    await _seed_summarized(db_session, keywords=["docker"], key="m", published_at=NOW)
+    await _seed_user(db_session, ["docker"])
+    sender = FakeEmailSender()
+    after_send = datetime(2026, 12, 10, 0, 5, tzinfo=UTC)
+    sent_count_when_clock_ran: list[int] = []
+
+    def clock() -> datetime:
+        sent_count_when_clock_ran.append(len(sender.sent))
+        return after_send
+
+    await _send(db_session, sender, clock=clock)
+
+    assert sent_count_when_clock_ran == [1]  # 발송이 끝난 뒤에 한 번
+    assert await verify_session.scalar(select(Digest.sent_at)) == after_send
 
 
 # --- 다이제스트: 임베딩 전략 -------------------------------------------------

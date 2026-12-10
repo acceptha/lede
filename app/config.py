@@ -75,6 +75,16 @@ class Settings(BaseSettings):
     chars_per_min: int = Field(default=500, gt=0)
     # dead-letter — 요약 실패가 이 횟수 이상이면 park(재시도 제외) (DESIGN §5)
     deadletter_max_attempts: int = Field(default=3, gt=0)
+    # 한 번 실패한 글을 다시 시도하기까지의 최소 간격(시간). attempts를 "잡 재시도"가
+    # 아니라 "실행" 단위로 세기 위한 값이다 — 429로 run_pipeline이 처음부터 다시 돌아도
+    # 방금 실패한 글은 건너뛴다. 기본 12시간의 근거:
+    # - 아래쪽: 한 번의 스케줄 실행이 끝나기까지의 최악은 시도 4회 × job_timeout 1,800초
+    #   = 2시간(+ jitter 대기 최대 14초). 12시간은 그 6배라 재시도가 다시 집을 일이 없다.
+    # - 위쪽: 스케줄 간격 24시간보다 작아야 다음 날 실행이 그 글을 다시 시도한다. 간격은
+    #   실행 시작 시각끼리 재므로 정확히 24시간 뒤와 비교되고, 12시간이면 스케줄 시각을
+    #   몇 시간 옮겨도 하루를 통째로 건너뛰지 않는다.
+    # 0이면 간격 없이 매 실행(잡 재시도 포함)마다 다시 시도한다.
+    deadletter_retry_interval_hours: float = Field(default=12.0, ge=0)
 
     # --- 임베딩(V3 벡터 방향) — 기본 fake, ollama 시 bge-m3(다국어) ---
     embedding_provider: Literal["fake", "ollama"] = "fake"

@@ -1,13 +1,16 @@
 """dead-letter 저장/조회 (DESIGN §5 — N회 실패 기록하고 계속).
 
 record: 대상당 1행 upsert(attempts += 1). parked_content_ids: attempts 임계 이상(park) 집합.
+excluded_content_ids: 이번 실행이 건드리지 않을 집합 = park + 재시도 간격이 안 지난 글.
+clear: 대상이 결국 성공했을 때 그 행을 지운다(해결된 실패를 목록에 남기지 않는다).
 delete: 행을 지워 park를 푼다 → 다음 실행에서 그 글을 다시 시도한다.
 실패가 영속되어 "어떤 글이 왜 실패했는지"가 남고, 임계 초과 시 재시도에서 제외된다.
 """
 
+from datetime import datetime
 from typing import Any, Protocol, cast
 
-from sqlalchemy import CursorResult, delete, func, select
+from sqlalchemy import CursorResult, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,16 +29,27 @@ class SqlDeadLetterRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def record(self, *, job_type: str, content_id: int | None, error: str) -> None:
-        stmt = pg_insert(DeadLetter).values(
+    async def record(
+        self, *, job_type: str, content_id: int | None, error: str, now: datetime | None = None
+    ) -> None:
+        """now를 주면 updated_at(마지막 실패 시각)을 그 값으로 적는다. 없으면 DB의 now().
+
+        요약 파이프라인은 now를 준다 — 재시도 간격(excluded_content_ids)을 같은 시계로
+        재야 하기 때문이다. 쓰는 쪽은 DB 시계, 읽는 쪽은 앱 시계면 두 시계의 차이만큼
+        간격이 어긋나고, 테스트에서 시각을 주입할 수도 없다.
+        """
+        values: dict[str, Any] = dict(
             job_type=job_type, content_id=content_id, error=error, attempts=1
         )
+        if now is not None:
+            values["updated_at"] = now
+        stmt = pg_insert(DeadLetter).values(**values)
         stmt = stmt.on_conflict_do_update(
             constraint="uq_deadletter_job_content",
             set_={
                 "attempts": DeadLetter.attempts + 1,
                 "error": error,
-                "updated_at": func.now(),
+                "updated_at": now if now is not None else func.now(),
             },
         )
         await self._session.execute(stmt)
@@ -49,6 +63,38 @@ class SqlDeadLetterRepository:
             )
         )
         return {content_id for content_id in rows if content_id is not None}
+
+    async def excluded_content_ids(
+        self, *, job_type: str, max_attempts: int, failed_after: datetime
+    ) -> set[int]:
+        """이번 실행에서 다시 시도하지 않을 콘텐츠.
+
+        - park: attempts가 임계 이상 → 사람이 행을 지워 풀기 전까지 제외.
+        - 재시도 간격 안: 마지막 실패(updated_at)가 failed_after보다 나중 → 이번만 제외.
+          Arq Retry(429)는 잡을 몇 초~몇 분 뒤 처음부터 다시 돌린다. 간격이 없으면 방금
+          실패한 글을 그때마다 다시 불러 attempts가 한 번의 스케줄 실행 안에서 임계까지
+          오른다("N회 실패"가 "N번의 실행"이 아니라 "N번의 잡 재시도"가 된다).
+
+        두 경우 모두 행이 있어야 제외된다 — 행을 지우면(DELETE /dead-letters/{id}) 그 글은
+        바로 다음 실행의 대상이다. 간격은 시간이 지나면 저절로 풀리므로 글이 영영
+        숨는 일은 없다.
+        """
+        rows = await self._session.scalars(
+            select(DeadLetter.content_id).where(
+                DeadLetter.job_type == job_type,
+                DeadLetter.content_id.is_not(None),
+                or_(DeadLetter.attempts >= max_attempts, DeadLetter.updated_at > failed_after),
+            )
+        )
+        return {content_id for content_id in rows if content_id is not None}
+
+    async def clear(self, *, job_type: str, content_id: int) -> None:
+        """대상의 dead-letter 행을 지운다. 없으면 아무 일도 하지 않는다."""
+        await self._session.execute(
+            delete(DeadLetter).where(
+                DeadLetter.job_type == job_type, DeadLetter.content_id == content_id
+            )
+        )
 
     async def list(self) -> list[DeadLetter]:
         result = await self._session.execute(

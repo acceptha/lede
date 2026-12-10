@@ -63,6 +63,33 @@ async def test_same_content_in_another_digest_is_allowed(db_session):
     await db_session.flush()  # 예외 없음
 
 
+async def test_digest_status_outside_lifecycle_is_rejected(db_session):
+    # 상태는 pending·sent뿐이다 (DESIGN §5). 코드는 이 두 값과의 비교로 발송 여부를 정하므로
+    # 다른 값이 들어간 다이제스트는 발송도 재발송도 되지 않는다 → ck_digests_status가 거부.
+    digest_id, _ = await _digest_and_content(db_session)
+    with pytest.raises(IntegrityError) as exc:
+        await db_session.execute(
+            text("UPDATE digests SET status = 'sending' WHERE id = :id"), {"id": digest_id}
+        )
+    assert "ck_digests_status" in str(exc.value)
+
+
+async def test_digest_inserted_without_status_starts_pending(db_session):
+    # ORM을 거치지 않는 INSERT(수동 SQL)도 같은 상태에서 시작한다 — 컬럼의 server default
+    digest_id, _ = await _digest_and_content(db_session)
+    user_id = await db_session.scalar(
+        text("SELECT user_id FROM digests WHERE id = :id"), {"id": digest_id}
+    )
+    status = await db_session.scalar(
+        text(
+            "INSERT INTO digests (user_id, digest_date) VALUES (:uid, '2026-12-11') "
+            "RETURNING status"
+        ),
+        {"uid": user_id},
+    )
+    assert status == "pending"
+
+
 async def test_duplicate_source_url_is_rejected(db_session):
     db_session.add(Source(source_name="처음", source_url="http://dup/feed", source_type="rss"))
     await db_session.flush()
