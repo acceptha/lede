@@ -25,7 +25,7 @@ from app.clock import today_in
 from app.collect.pipeline import collect_all_sources
 from app.collect.rss import DEFAULT_TIMEOUT, USER_AGENT, fetch_feed
 from app.config import get_settings
-from app.db.base import SessionFactory
+from app.db.session import SessionFactory
 from app.digest.pipeline import build_and_send
 from app.email.factory import get_email_sender
 from app.email.sender import EmailError

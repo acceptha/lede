@@ -4,6 +4,11 @@ idempotency의 실체인 제약들 (DESIGN §5):
 - contents.content_hash UNIQUE      → 본문이 같은 글 재수집·재요약 0회
 - contents.original_url UNIQUE      → 주소가 같은 글(본문만 수정된 글) 재수집 0회
 - digests (user_id, digest_date) UNIQUE → 중복 발송 0회
+- digest_items (digest_id, content_id) UNIQUE → 한 다이제스트에 같은 글 두 번 0회
+- sources.source_url UNIQUE         → 같은 피드 중복 등록 0회 (seed 재실행 안전)
+
+인덱스 원칙: 복합 UNIQUE는 그 자체가 인덱스이고 앞쪽 컬럼만으로도 탐색된다. 그래서
+UNIQUE의 첫 컬럼에는 인덱스를 따로 만들지 않는다(쓰기 비용만 늘어난다).
 """
 
 from datetime import date, datetime
@@ -43,6 +48,8 @@ class User(Base):
 
 class Source(Base):
     __tablename__ = "sources"
+    # 같은 피드를 두 번 등록하면 같은 글을 두 번 긁는다. seed는 이 제약 + ON CONFLICT에 기댄다
+    __table_args__ = (UniqueConstraint("source_url", name="uq_sources_source_url"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     source_name: Mapped[str] = mapped_column(String(200))
@@ -99,8 +106,10 @@ class UserInterest(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
-    # 등록 시 정규화 함수 적용 (소문자화 + 별칭 매핑) — 점수 함수 입력
-    keyword: Mapped[str] = mapped_column(String(100), index=True)
+    # 등록 시 정규화 함수 적용 (소문자화 + 별칭 매핑) — 점수 함수 입력.
+    # keyword 단독 인덱스는 두지 않는다 — 모든 조회가 user_id로 시작하므로
+    # uq_user_keyword(user_id, keyword)가 처리한다.
+    keyword: Mapped[str] = mapped_column(String(100))
 
     user: Mapped[User] = relationship(back_populates="interests")
 
@@ -133,10 +142,20 @@ class Digest(Base):
 
 class DigestItem(Base):
     __tablename__ = "digest_items"
+    # 한 다이제스트에 같은 글은 한 번만. (digest_id, content_id) 순서라 digest_id만으로
+    # 찾는 조회(다이제스트 본문 로드)도 이 인덱스를 쓴다.
+    __table_args__ = (
+        UniqueConstraint("digest_id", "content_id", name="uq_digest_item_digest_content"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     digest_id: Mapped[int] = mapped_column(ForeignKey("digests.id", ondelete="CASCADE"))
-    content_id: Mapped[int] = mapped_column(ForeignKey("contents.id", ondelete="CASCADE"))
+    # 인덱스 이유: 후보 조회가 매 실행마다 "이미 수록된 content_id"를 걸러 내고
+    # (app/digest/repository.py), contents 삭제 시 FK CASCADE도 이 컬럼으로 행을 찾는다.
+    # 위 UNIQUE는 digest_id가 앞이라 content_id 단독 탐색에는 쓰이지 않는다.
+    content_id: Mapped[int] = mapped_column(
+        ForeignKey("contents.id", ondelete="CASCADE"), index=True
+    )
     # 선정 당시 점수 스냅샷 — 점수 함수 품질 회고 / V3·V4 측정 데이터
     score: Mapped[float] = mapped_column()
 
@@ -156,7 +175,8 @@ class DeadLetter(Base):
     __table_args__ = (UniqueConstraint("job_type", "content_id", name="uq_deadletter_job_content"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    job_type: Mapped[str] = mapped_column(String(50), index=True)
+    # job_type 단독 인덱스는 두지 않는다 — uq_deadletter_job_content의 첫 컬럼이다.
+    job_type: Mapped[str] = mapped_column(String(50))
     content_id: Mapped[int | None] = mapped_column(ForeignKey("contents.id", ondelete="CASCADE"))
     error: Mapped[str] = mapped_column(Text)
     attempts: Mapped[int] = mapped_column(Integer, default=1)
