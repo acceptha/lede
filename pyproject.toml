@@ -38,8 +38,10 @@ include = ["app*"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-# Alembic 생성물(env.py·마이그레이션)은 보일러플레이트라 린트/포맷 제외
-extend-exclude = ["alembic"]
+# Alembic 생성물(env.py·마이그레이션)은 보일러플레이트라 린트/포맷 제외.
+# 마크다운도 제외한다 — 최신 ruff는 문서 속 코드 블록까지 포맷하는데, 문서의 예시 코드는
+# 설명을 위해 주석을 줄 맞춰 둔 것이라 포매터가 손대면 안 된다.
+extend-exclude = ["alembic", "*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
