@@ -31,7 +31,9 @@ RSS 수집 → LLM 요약 → 관심사 점수 필터 → 일일 다이제스트
 docker compose up -d --build      # 전체 스택 기동 (성공 기준: 이 한 줄로 재현)
 docker compose up -d postgres redis   # 로컬 개발 시 인프라만
 pytest                            # 전체 테스트 (LLM 실호출 0회여야 함)
-pytest -x -q tests/test_pipeline.py   # 파이프라인 빠른 검증
+pytest -x -q tests/test_worker.py     # 워커 잡(재시도 변환) 빠른 검증
+TEST_DATABASE_URL=... pytest -m integration   # 파이프라인 본체 — 실 Postgres 필요
+uv sync --extra dev               # 로컬 환경 (uv.lock 고정). 의존성을 바꾸면 `uv lock` 후 lock도 커밋
 alembic upgrade head              # DB 마이그레이션 적용
 alembic revision --autogenerate -m "msg"  # 마이그레이션 생성
 ruff check . && ruff format .     # 린트 + 포맷
@@ -43,7 +45,7 @@ ruff check . && ruff format .     # 린트 + 포맷
 2. **Idempotency**: 파이프라인은 언제든 재실행 가능해야 한다. 요약은 `content_hash`로 캐싱(같은 글 재요약 0회), 발송은 `digests(user_id, digest_date)` UNIQUE 제약으로 중복 방지. 새 작업을 추가할 때마다 "두 번 실행하면?"을 자문하라.
 3. **비용**: 예상 읽기 시간은 LLM에 묻지 않는다 — 글자 수 ÷ 분당 속도로 계산. 요약은 저비용 모델로 시작, 측정 없이 상위 모델로 승급 금지. LLM 출력은 구조화(JSON)로 받는다.
 4. **async 일관성**: API와 워커 모두 async. 파이프라인에 sync 블로킹 I/O를 넣지 않는다 (DB는 async 드라이버, HTTP는 httpx async).
-5. **실패 격리**: 한 콘텐츠의 요약 실패가 파이프라인 전체를 멈추면 안 된다. N회 재시도 후 dead-letter 기록하고 계속 진행. LLM 호출 재시도에만 full jitter 적용, RSS·이메일 발송은 결정론적 백오프 (DESIGN.md §5 — 의도된 구분).
+5. **실패 격리**: 한 콘텐츠의 요약 실패가 파이프라인 전체를 멈추면 안 된다. N회 재시도 후 dead-letter 기록하고 계속 진행. 일시 장애(연결 실패·타임아웃·5xx)는 dead-letter에 쌓지 않고 다음 실행으로 미룬다. LLM 호출 재시도에만 full jitter 적용, RSS·이메일 발송은 결정론적 백오프 (DESIGN.md §5 — 의도된 구분).
 6. **키워드 정규화**: LLM 키워드 출력과 `user_interests` 등록에 동일한 정규화 함수(소문자화 + 별칭 매핑)를 적용한다. 한쪽만 정규화하면 점수 함수가 망가진다.
 
 ## 스코프 가드 (하지 말 것)
@@ -79,4 +81,5 @@ ruff check . && ruff format .     # 린트 + 포맷
 - 새 기능 전에 DESIGN.md의 해당 섹션을 먼저 확인하고, 설계와 다르게 구현해야 한다면 코드부터 쓰지 말고 이유를 설명하라
 - 설계 결정 변경이 필요하면 DESIGN.md 수정을 먼저 제안 (문서가 SSOT)
 - 성공 기준(DESIGN.md §9)에 영향을 주는 변경은 해당 항목을 명시적으로 언급
-- 모든 파이프라인 작업(collect/summarize/send)에는 단위 테스트를 함께 작성. 점수 함수 테스트에 정규화 케이스(대소문자, 한/영 별칭) 포함
+- 잡(`app/worker.py`)은 얇게 유지한다 — 로직은 `app/*/pipeline.py`에 세션·provider를 인자로 받는 함수로 두고, 잡은 그것을 부른 뒤 결과를 Arq `Retry`로 옮기기만 한다
+- 모든 파이프라인 작업(collect/summarize/send)에는 테스트를 함께 작성 — 본체는 `tests/integration/`(실 DB), 잡의 재시도 변환은 `tests/test_worker.py`. 점수 함수 테스트에 정규화 케이스(대소문자, 한/영 별칭) 포함

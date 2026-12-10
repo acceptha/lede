@@ -1,6 +1,8 @@
 # TODO — 피드 수집 fan-out (동시 수집)
 
 > 상태: **미적용** (2026-09 기준). 현재 `collect_feeds`는 `for` + `await` 순차 수집.
+>
+> **2026-12-10 갱신:** 아래 본문의 코드 인용은 리팩터링 전 기준이다. 수집 루프는 `app/collect/pipeline.py`의 `collect_all_sources`로 옮겨졌고, 재시도는 잡 단위 `Retry`가 아니라 **소스 단위**(잡 안에서 결정론적 백오프)로 바뀌었다(DESIGN §5). "단위 테스트가 없다"던 전제도 해소됐다 — `tests/integration/test_pipeline_jobs.py`가 소스 격리·재시도·멱등성을 검증한다. fan-out을 적용한다면 대상은 `collect_all_sources`의 소스 루프이고, 소스별 재시도 대기(`sleep`)가 순차 실행 시간을 늘리는 만큼 적용 동기는 전보다 커졌다.
 > 성격: 성능 개선. **지금은 실익이 없어 미룬 것** — mypy(미완성 항목)와 성격이 다르다.
 > 관련: CLAUDE.md 절대규칙 4·5, DESIGN.md §2 · §5
 

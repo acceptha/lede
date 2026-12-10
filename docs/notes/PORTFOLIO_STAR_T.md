@@ -92,7 +92,7 @@ FastAPI: /interests(관심사 CRUD) · /dead-letters(관측) · /docs(Swagger)
 
 - **문서가 SSOT**: 기술 결정을 코드보다 먼저 DESIGN.md에 대안 비교와 함께 기록. 구현이 설계와 달라지면 문서를 먼저 수정
 - **수직 슬라이스 우선**: "수집→요약→발송" 한 줄기를 먼저 관통 후 확장. 커밋 히스토리가 이 순서 그대로 남아 있음 (conventional commits, 커밋 본문에 설계 조항 참조)
-- **리뷰 가능한 산출물**: `docker compose up` 한 줄 재현, CI(GitHub Actions ruff+pytest 2잡), 예상 면접 Q&A 문서(docs/INTERVIEW.md)까지 리뷰어 관점으로 준비
+- **리뷰 가능한 산출물**: `docker compose up` 한 줄 재현, CI(GitHub Actions ruff+pytest 2잡), 예상 면접 Q&A 문서(docs/notes/INTERVIEW.md)까지 리뷰어 관점으로 준비
 
 ---
 

@@ -1,7 +1,7 @@
 # 복습 노트 — lede
 
 > 세션 기록. 짧게 유지한다. 상세 설명 대신 **다시 볼 것만.**
-> 커리큘럼: [STUDY_CURRICULUM.md](./STUDY_CURRICULUM.md) · 면접: [INTERVIEW.md](./INTERVIEW.md) · 미도입: [TODO_MYPY.md](./TODO_MYPY.md)
+> 커리큘럼: [STUDY_CURRICULUM.md](./STUDY_CURRICULUM.md) · 면접: [INTERVIEW.md](./INTERVIEW.md) · 미도입: [TODO_MYPY.md](../TODO_MYPY.md)
 
 ---
 
@@ -33,8 +33,8 @@
 | `Retry(defer=full_jitter)` | ✅ | `worker.py:124`, `retry.py` |
 | 임베딩 + pgvector 코사인 | ✅ | `app/embedding/`, `scoring/cosine.py` |
 | Arq Redis 키·in-progress 락·JobStatus | ✅ | 라이브러리 내부 (`.venv/arq/`)에서 확인 |
-| **mypy** | ❌ | 미도입 — [TODO_MYPY.md](./TODO_MYPY.md) |
-| **fan-out/fan-in (`gather` 수집)** | ❌ | 미적용 — [TODO_FANOUT.md](./TODO_FANOUT.md) |
+| **mypy** | ❌ | 미도입 — [TODO_MYPY.md](../TODO_MYPY.md) |
+| **fan-out/fan-in (`gather` 수집)** | ❌ | 미적용 — [TODO_FANOUT.md](../TODO_FANOUT.md) |
 | **멱등성 키 (Idempotency-Key)** | ❌ | 교과서 패턴. **채택 안 함** — SES 미지원 |
 | **Outbox 패턴** | ❌ | 교과서 패턴. **채택 안 함** — 테이블+워커 추가 비용 |
 | **SES 실발송** | ❌ | `FakeEmailSender`만 존재. `factory.py:15`가 그 외를 `ValueError` |
@@ -483,7 +483,7 @@ def wakeup(self):
 > "`summarize_pending`은 재시도 전에 진행분을 커밋하는데(`worker.py:122`), `embed_pending`은 루프가 끝난 뒤 한 번만 커밋합니다. 중간 배치에서 실패하면 앞선 배치의 임베딩도 함께 롤백되죠. 임베딩은 로컬 Ollama라 비용이 0이어서 지금은 문제없지만, 유료 임베딩 API로 바꾸면 배치마다 커밋하도록 고쳐야 합니다."
 
 **② mypy 미도입**
-> "Protocol로 provider를 추상화했는데 정합성을 검증하는 도구가 없습니다. 테스트는 Fake만 주입해서 실제 provider는 한 번도 실행되지 않고요. CI에 `mypy app/`을 넣는 게 다음 작업입니다." → [TODO_MYPY.md](./TODO_MYPY.md)
+> "Protocol로 provider를 추상화했는데 정합성을 검증하는 도구가 없습니다. 테스트는 Fake만 주입해서 실제 provider는 한 번도 실행되지 않고요. CI에 `mypy app/`을 넣는 게 다음 작업입니다." → [TODO_MYPY.md](../TODO_MYPY.md)
 
 **③ 점수 함수 관찰 트리거**
 > "관심사가 많은 유저일수록 Jaccard 분모가 커져 점수가 깎이는 현상이 예상됩니다. `digest_items.score`에 선정 당시 점수를 스냅샷으로 남기고 있어서, 그게 측정되면 Tversky 비대칭형으로 전환할 계획입니다. 측정 전에 선제 도입은 하지 않았습니다." (DESIGN §5)
@@ -500,5 +500,5 @@ def wakeup(self):
 
 - [ ] **2단계 마무리 실습** — sync vs async 시간 비교 ([PRACTICE.md](./PRACTICE.md) 2-1)
 - [ ] **3단계 FastAPI** — `main.py` → `router.py` → `schema.py`, `Depends` 의존성 주입
-- [ ] mypy 실제 도입 ([TODO_MYPY.md](./TODO_MYPY.md))
+- [ ] mypy 실제 도입 ([TODO_MYPY.md](../TODO_MYPY.md))
 - [ ] `embed_pending` 배치별 commit 검토

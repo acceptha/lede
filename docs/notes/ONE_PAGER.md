@@ -28,4 +28,4 @@
 `collect_feeds → summarize_pending → embed_pending → build_and_send_digest` (매일 스케줄, 전 단계 멱등)
 
 ### 더 보기
-README(전체) · docs/DESIGN.md(설계 SSOT) · docs/PORTFOLIO.md(상세 정리) · docs/OLLAMA.md(로컬 LLM)
+README(전체) · docs/DESIGN.md(설계 SSOT) · docs/notes/PORTFOLIO.md(상세 정리) · docs/OLLAMA.md(로컬 LLM)

@@ -122,7 +122,7 @@ mypy app/                         # 정적 타입 검사 (Protocol 구현체 정
 |---|---|
 | 서드파티 스텁 없음 (feedparser, arq, pgvector, apscheduler) | 위 `ignore_missing_imports` 오버라이드 |
 | SQLAlchemy 2.0 `Mapped[...]` | 2.0은 PEP 681을 지원해 mypy가 기본 인식. 별도 플러그인 불필요 |
-| `ctx: dict`에서 꺼낸 값 (`ctx["llm_provider"]`) | `dict`는 값 타입이 `Any` → 검사가 느슨하다. `provider: LLMProvider = ctx[...]` 처럼 **명시 어노테이션**을 붙여야 검사 지점이 생긴다 (worker.py는 이미 그렇게 되어 있음) |
+| `ctx: dict`에서 꺼낸 값 (`ctx["llm_provider"]`) | `dict`는 값 타입이 `Any` → 검사가 느슨하다. `provider: LLMProvider = ctx[...]` 처럼 **명시 어노테이션**을 붙여야 검사 지점이 생긴다 (2026-12-10 리팩터링 후 worker.py는 `ctx[...]`를 본체 함수에 바로 넘긴다 — 본체 함수의 파라미터 타입이 검사 지점이 된다) |
 | Pydantic v2 | 공식 mypy 플러그인이 있으나 v2는 기본 지원이 좋아 초기엔 불필요 |
 | 오류가 대량 발생 | `# type: ignore[에러코드]`로 임시 봉인 후 후속 커밋에서 제거. **파일 단위 무시는 지양** |
 
