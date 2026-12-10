@@ -327,11 +327,19 @@ async def test_collect_feeds_passes_feed_limits_from_ctx_settings_to_fetch_feed(
 
 
 async def test_embed_pending_returns_dict(monkeypatch):
+    seen: dict = {}
+
     async def fake(session, provider, **kwargs):
+        seen.update(kwargs)
         return EmbedResult(embedded=3, failed_batches=1)
 
     monkeypatch.setattr(w, "embed_pending_summaries", fake)
-    assert await w.embed_pending(_ctx()) == {"embedded": 3, "failed_batches": 1}
+    result = await w.embed_pending(_ctx(embed_batch_limit=7))
+
+    assert result == {"embedded": 3, "failed_batches": 1}
+    # 본체에는 기본값이 없다 — 상한은 ctx의 설정에서 건너가야 한다.
+    # 빠지면 밀린 요약 전부가 한 잡에 실린다(상한이 없던 때의 동작).
+    assert seen == {"batch_limit": 7}
 
 
 # --- summarize_pending: 429 → full jitter 재시도 -----------------------------

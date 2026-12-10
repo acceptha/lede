@@ -79,6 +79,16 @@ class Settings(BaseSettings):
     # --- 임베딩(V3 벡터 방향) — 기본 fake, ollama 시 bge-m3(다국어) ---
     embedding_provider: Literal["fake", "ollama"] = "fake"
     ollama_embed_model: str = "bge-m3"
+    # 한 번의 실행에서 임베딩할 최대 요약 수. 남은 요약은 다음 실행이 최신부터 이어서 채운다.
+    # 상한이 없으면 jaccard → embedding 전환 직후 밀린 요약이 전부 한 잡에 실린다
+    # (실측: 대기 9,900건 = 조회 9.1 MB, provider 호출 619회).
+    # 기본 160 = provider 배치(EMBED_BATCH 16건) × 10회. 두 가지를 보고 잡았다:
+    # (1) 하루에 새로 생기는 요약의 상한 SUMMARIZE_BATCH_LIMIT(50)의 3배 남짓이라, 평소엔
+    #     그날 요약을 전부 임베딩하고도 밀린 분량을 하루 110건 이상 줄인다.
+    # (2) 호출 10회는 최악(매번 읽기 타임아웃 60초)에도 600초 — 수집·요약과 함께 쓰는
+    #     job_timeout 1800초 안에 든다. 실제 임베딩 지연은 아직 재지 않았다 —
+    #     재고 나서 올린다(DESIGN §5 "측정 후에만 승급").
+    embed_batch_limit: int = Field(default=160, gt=0)
 
     # --- 점수 / 다이제스트 선정 ---
     # 점수 전략 — jaccard(토큰 겹침) | embedding(관심사↔콘텐츠 임베딩 코사인, V3)

@@ -147,6 +147,7 @@ def test_timezone_from_environment_is_validated(monkeypatch):
         ("digest_top_n", 1),
         ("digest_candidate_days", 1),
         ("summarize_batch_limit", 1),
+        ("embed_batch_limit", 1),
         ("summarize_max_chars", 1),
         ("collect_max_tries", 1),
         ("collect_max_feed_bytes", 1),
@@ -175,6 +176,8 @@ def test_numeric_boundary_is_accepted(field, value):
         ("digest_candidate_days", -1),
         ("summarize_batch_limit", 0),  # 0이면 요약이 영원히 한 건도 진행되지 않는다
         ("summarize_batch_limit", -1),
+        ("embed_batch_limit", 0),  # 0이면 임베딩이 영원히 한 건도 진행되지 않는다
+        ("embed_batch_limit", -1),
         ("summarize_max_chars", 0),
         ("collect_max_tries", 0),  # 0회 시도 = 수집하지 않음
         ("collect_max_tries", -1),

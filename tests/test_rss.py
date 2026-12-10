@@ -47,13 +47,27 @@ SAMPLE_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 
 class FakeSink:
-    """content_hash 집합으로 중복을 흉내내는 가짜 저장소."""
+    """content_hash 집합으로 중복을 흉내내는 가짜 저장소.
 
-    def __init__(self) -> None:
+    lookup_sees_nothing=True면 find_existing이 항상 "없다"고 답한다 — 조회와 INSERT 사이에
+    다른 실행이 같은 글을 넣은 경합을 흉내낸다(조회는 못 봤지만 INSERT는 충돌한다).
+    """
+
+    def __init__(self, *, lookup_sees_nothing: bool = False) -> None:
         self.seen: set[str] = set()
         self.rows: list[dict] = []
+        self.lookups = 0  # find_existing 호출 횟수
+        self.insert_attempts = 0  # add_if_absent 호출 횟수 (= DB로 보낸 INSERT 수)
+        self._lookup_sees_nothing = lookup_sees_nothing
+
+    async def find_existing(self, *, urls, content_hashes) -> tuple[set[str], set[str]]:
+        self.lookups += 1
+        if self._lookup_sees_nothing:
+            return set(), set()
+        return set(), self.seen & set(content_hashes)
 
     async def add_if_absent(self, *, content_hash: str, **fields) -> bool:
+        self.insert_attempts += 1
         if content_hash in self.seen:
             return False
         self.seen.add(content_hash)
@@ -536,3 +550,41 @@ async def test_collect_source_is_idempotent_on_rerun():
     assert second.new == 0
     assert second.duplicate == 2
     assert len(sink.rows) == 2
+
+
+async def test_collect_source_does_not_send_known_items_to_the_sink():
+    # 이미 있는 글은 조회 한 번으로 걸러지고 INSERT(본문 전송)까지 가지 않는다
+    sink = FakeSink()
+    await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
+    assert (sink.lookups, sink.insert_attempts) == (1, 2)
+
+    second = await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
+
+    assert (sink.lookups, sink.insert_attempts) == (2, 2)  # 조회만 한 번 더, INSERT는 0회
+    assert (second.new, second.duplicate) == (0, 2)
+
+
+async def test_collect_source_counts_new_from_the_insert_not_from_the_lookup():
+    # 조회는 "없다"고 했지만 그사이 다른 실행이 넣었다 → INSERT가 충돌한다.
+    # new는 조회 결과가 아니라 INSERT가 실제로 쓴 행 수여야 한다.
+    sink = FakeSink(lookup_sees_nothing=True)
+    await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
+
+    raced = await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
+
+    assert sink.insert_attempts == 4  # 조회가 못 걸렀으니 INSERT까지 갔다
+    assert (raced.new, raced.duplicate) == (0, 2)
+    assert len(sink.rows) == 2
+
+
+async def test_collect_source_skips_the_lookup_for_an_empty_feed():
+    async def empty(url: str) -> bytes:
+        return (
+            b"""<?xml version="1.0"?><rss version="2.0"><channel><title>t</title></channel></rss>"""
+        )
+
+    sink = FakeSink()
+    result = await collect_source(source_id=1, feed_url="x", fetch=empty, sink=sink)
+
+    assert (result.fetched, result.new, result.duplicate) == (0, 0, 0)
+    assert sink.lookups == 0

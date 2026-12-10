@@ -122,9 +122,16 @@ async def summarize_pending(ctx: dict) -> dict:
 
 
 async def embed_pending(ctx: dict) -> dict:
-    """임베딩 없는 요약을 임베딩한다 (V3). 수동 실행용 — 전략과 무관하게 항상 돈다."""
+    """임베딩 없는 요약을 임베딩한다 (V3). 수동 실행용 — 전략과 무관하게 항상 돈다.
+
+    한 번에 EMBED_BATCH_LIMIT건까지만 한다. 밀린 요약이 많으면(전략 전환 직후) 이 잡을
+    여러 번 걸어 빨리 채울 수 있다 — 매번 남은 것을 최신부터 이어서 집는다.
+    """
+    settings = _settings(ctx)
     async with ctx["session_factory"]() as session:
-        result = await embed_pending_summaries(session, ctx["embedding_provider"])
+        result = await embed_pending_summaries(
+            session, ctx["embedding_provider"], batch_limit=settings.embed_batch_limit
+        )
     return result.as_dict()
 
 
