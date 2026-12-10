@@ -90,7 +90,7 @@ async def test_collect_source_counts_new():
 
 
 async def test_collect_source_is_idempotent_on_rerun():
-    # 같은 sink로 두 번 수집 → 두 번째는 전부 중복 (재실행 시 중복 0건, 절대규칙 2)
+    # 같은 sink로 두 번 수집 → 두 번째는 전부 중복 (재실행 시 중복 0건, DESIGN §5 idempotency)
     sink = FakeSink()
     await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)
     second = await collect_source(source_id=1, feed_url="x", fetch=fake_fetch, sink=sink)

@@ -1,4 +1,4 @@
-"""실 DB 통합 테스트 — content_hash 중복 차단 + 요약 캐싱 (절대규칙 2)."""
+"""실 DB 통합 테스트 — content_hash 중복 차단 + 요약 캐싱 (DESIGN §5 idempotency)."""
 
 import pytest
 from sqlalchemy import func, select

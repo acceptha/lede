@@ -1,6 +1,6 @@
 """async SQLAlchemy 베이스 — DeclarativeBase + 엔진/세션 팩토리.
 
-DB는 async 드라이버(asyncpg)로만 접근한다 (CLAUDE.md 절대규칙 4).
+DB는 async 드라이버(asyncpg)로만 접근한다 (DESIGN §2).
 엔진 생성은 lazy라 import 시점에 실제 연결하지 않는다.
 """
 

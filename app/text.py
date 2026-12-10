@@ -1,6 +1,6 @@
 """HTML → 플레인 텍스트. 외부 의존성 없이 stdlib만.
 
-content:encoded 본문에서 태그를 제거해 (1) LLM에 보낼 토큰을 아끼고(절대규칙 3),
+content:encoded 본문에서 태그를 제거해 (1) LLM에 보낼 토큰을 아끼고(DESIGN §5 비용 최적화),
 (2) 읽기 시간 글자수 기준을 본문 텍스트로 맞춘다. script/style 내용은 버린다.
 """
 

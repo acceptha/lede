@@ -1,4 +1,4 @@
-"""키워드 정규화 단위 테스트 — 점수 함수 정규화 케이스 (대소문자·한/영 별칭, 절대규칙 6)."""
+"""키워드 정규화 단위 테스트 — 대소문자·한/영 별칭 (DESIGN §5 적용 정책 1)."""
 
 from app.keywords import normalize_keyword, normalize_keywords
 
