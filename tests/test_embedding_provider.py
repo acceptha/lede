@@ -26,6 +26,21 @@ async def test_fake_batch_length():
     assert len(out) == 3
 
 
+async def test_fake_fills_requested_dimension():
+    # sha256(32바이트)보다 큰 차원도 채운다 — 저장 컬럼 vector(1024)에 들어가야 한다
+    vector = (await FakeEmbeddingProvider(dim=1024).embed(["x"]))[0]
+    assert len(vector) == 1024
+
+
+def test_factory_fake_matches_storage_dimension():
+    from app.config import Settings
+    from app.db.models import EMBEDDING_DIM
+    from app.embedding.factory import get_embedding_provider
+
+    provider = get_embedding_provider(Settings(_env_file=None))
+    assert provider._dim == EMBEDDING_DIM
+
+
 def test_parse_ollama_ok():
     vectors = _parse_embeddings({"embeddings": [[0.1, 0.2], [0.3, 0.4]]}, 2)
     assert vectors == [[0.1, 0.2], [0.3, 0.4]]
