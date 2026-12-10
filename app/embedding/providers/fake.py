@@ -6,6 +6,8 @@ dim은 저장 컬럼의 차원과 맞춰야 DB에 들어간다(factory가 EMBEDD
 
 import hashlib
 
+from app.embedding.provider import EmbeddingError
+
 
 class FakeEmbeddingProvider:
     def __init__(self, mapping: dict[str, list[float]] | None = None, dim: int = 8) -> None:
@@ -14,6 +16,10 @@ class FakeEmbeddingProvider:
         self.call_count = 0
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        # 실제 provider는 빈 입력에 EmbeddingError를 낸다. Fake만 []를 돌려주면 "빈 목록을
+        # 보내는 버그"가 테스트에서는 통과하고 운영에서만 터진다 — 계약을 맞춘다.
+        if not texts:
+            raise EmbeddingError("fake embed: 빈 입력")
         self.call_count += 1
         return [self._mapping.get(t) or self._deterministic(t) for t in texts]
 

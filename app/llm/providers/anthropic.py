@@ -74,10 +74,14 @@ def _to_llm_error(exc: Exception) -> LLMError:
 
 
 class AnthropicProvider:
-    def __init__(self, model: str = "claude-haiku-4-5") -> None:
+    def __init__(
+        self, model: str = "claude-haiku-4-5", *, client: AsyncAnthropic | None = None
+    ) -> None:
         self._model = model
-        # 재시도는 워커가 full jitter로 담당 → SDK 자동 재시도는 끔
-        self._client = AsyncAnthropic(max_retries=0)
+        # 재시도는 워커가 full jitter로 담당 → SDK 자동 재시도는 끔.
+        # client는 테스트용 주입구다 — 가짜 객체를 넣어 네트워크·키 없이 summarize() 본체를
+        # 검증한다. 직접 넣는 경우 max_retries=0은 넣는 쪽 책임이다(운영 경로는 None).
+        self._client = client if client is not None else AsyncAnthropic(max_retries=0)
 
     async def summarize(self, *, title: str, body: str) -> LLMSummary:
         # SDK의 TypedDict로 타입을 밝혀 둔다 — 키 이름을 틀리면 mypy가 잡는다

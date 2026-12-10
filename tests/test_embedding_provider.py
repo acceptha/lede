@@ -1,10 +1,19 @@
-"""임베딩 provider 단위 테스트 — Fake 결정론성 + Ollama 응답 파싱 (네트워크 0)."""
+"""임베딩 provider 단위 테스트 — Fake 결정론성 + Ollama 응답 파싱·embed() 본체 (네트워크 0).
 
+Ollama 쪽은 httpx.MockTransport로 가짜 서버 응답을 흘려 embed() 본체를 검증한다.
+임베딩 파이프라인은 EmbeddingError만 잡아 배치를 건너뛰므로, 어떤 응답이 와도 그 예외
+하나로만 나와야 한다(다른 예외가 새면 임베딩 단계가 통째로 죽는다).
+"""
+
+import json
+from collections.abc import Callable
+
+import httpx
 import pytest
 
 from app.embedding.provider import EmbeddingError
 from app.embedding.providers.fake import FakeEmbeddingProvider
-from app.embedding.providers.ollama import _parse_embeddings
+from app.embedding.providers.ollama import OllamaEmbeddingProvider, _parse_embeddings
 
 
 async def test_fake_is_deterministic():
@@ -32,13 +41,15 @@ async def test_fake_fills_requested_dimension():
     assert len(vector) == 1024
 
 
-def test_factory_fake_matches_storage_dimension():
+async def test_factory_fake_matches_storage_dimension():
     from app.config import Settings
     from app.db.models import EMBEDDING_DIM
     from app.embedding.factory import get_embedding_provider
 
+    # 내부 속성이 아니라 실제로 나오는 벡터의 길이로 확인한다 — DB가 보는 것은 이것이다
     provider = get_embedding_provider(Settings(_env_file=None))
-    assert provider._dim == EMBEDDING_DIM
+    vector = (await provider.embed(["x"]))[0]
+    assert len(vector) == EMBEDDING_DIM
 
 
 def test_parse_ollama_ok():
@@ -54,3 +65,96 @@ def test_parse_ollama_missing_raises():
 def test_parse_ollama_count_mismatch_raises():
     with pytest.raises(EmbeddingError):
         _parse_embeddings({"embeddings": [[0.1]]}, 2)
+
+
+# --- Fake와 실제의 계약 일치: 빈 입력 ------------------------------------------
+
+
+async def test_fake_rejects_empty_input_like_real_provider():
+    # Fake만 []를 돌려주면 "빈 목록을 보내는 버그"가 테스트에서만 통과한다
+    provider = FakeEmbeddingProvider()
+    with pytest.raises(EmbeddingError):
+        await provider.embed([])
+    assert provider.call_count == 0
+
+
+async def test_ollama_rejects_empty_input_without_calling_server():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"embeddings": []})
+
+    provider = OllamaEmbeddingProvider(transport=httpx.MockTransport(handler))
+    with pytest.raises(EmbeddingError):
+        await provider.embed([])
+    await provider.aclose()
+    assert calls == 0
+
+
+# --- Ollama embed() 본체: 가짜 전송(MockTransport)으로 서버 응답을 흉내 ---------
+
+Handler = Callable[[httpx.Request], httpx.Response]
+
+
+async def _embed(handler: Handler, texts: list[str], **kwargs) -> list[list[float]]:
+    provider = OllamaEmbeddingProvider(transport=httpx.MockTransport(handler), **kwargs)
+    try:
+        return await provider.embed(texts)
+    finally:
+        await provider.aclose()
+
+
+async def test_ollama_embed_success_returns_vectors_in_order():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]]})
+
+    vectors = await _embed(handler, ["가", "나"], model="some-embed-model")
+
+    assert vectors == [[0.1, 0.2], [0.3, 0.4]]
+    assert seen[0].url.path == "/api/embed"
+    assert json.loads(seen[0].content) == {"model": "some-embed-model", "input": ["가", "나"]}
+
+
+async def test_ollama_embed_200_non_json_body_raises_embedding_error():
+    # JSONDecodeError가 그대로 새면 파이프라인이 잡지 못한다
+    with pytest.raises(EmbeddingError):
+        await _embed(lambda request: httpx.Response(200, text="<html>gateway</html>"), ["가"])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [[0.1, 0.2]],  # dict가 아닌 JSON — .get()을 부르면 AttributeError
+        "just a string",
+        None,
+        {"error": "model not found"},
+        {"embeddings": "x"},  # 길이는 1로 맞지만 벡터 목록이 아니다
+        {"embeddings": ["ab"]},  # 원소가 벡터가 아니다
+        {"embeddings": [["a", "b"]]},  # 벡터의 원소가 숫자가 아니다
+        {"embeddings": [[]]},  # 빈 벡터
+        {"embeddings": [[0.1], [0.2]]},  # 개수 불일치
+    ],
+)
+async def test_ollama_embed_200_wrong_shape_raises_embedding_error(body):
+    with pytest.raises(EmbeddingError):
+        await _embed(lambda request: httpx.Response(200, json=body), ["가"])
+
+
+@pytest.mark.parametrize("status", [404, 429, 500])
+async def test_ollama_embed_http_error_raises_embedding_error(status):
+    with pytest.raises(EmbeddingError):
+        await _embed(lambda request: httpx.Response(status, text="boom"), ["가"])
+
+
+@pytest.mark.parametrize("exc_type", [httpx.ConnectError, httpx.ReadTimeout])
+async def test_ollama_embed_connection_failure_raises_embedding_error(exc_type):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc_type("down", request=request)
+
+    with pytest.raises(EmbeddingError):
+        await _embed(handler, ["가"])
