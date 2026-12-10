@@ -3,8 +3,10 @@
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
-from app.db.models import Content, Source, Summary, User, UserInterest
+from app.db.models import Content, Digest, DigestItem, Source, Summary, User, UserInterest
 from app.deadletter.repository import SqlDeadLetterRepository
 from app.digest.repository import DigestRepository
 from app.scoring.service import score_and_select
@@ -41,7 +43,39 @@ async def _seed_user(session, *, interests: list[str]) -> int:
     return u.id
 
 
-async def test_scoring_selection_and_send_idempotency(db_session):
+async def test_second_digest_for_same_user_and_date_is_rejected_by_db(db_session, verify_session):
+    """(user_id, digest_date) UNIQUE — 발송 idempotency의 실체 (DESIGN §5).
+
+    파이프라인은 get_by_date로 먼저 확인하지만 그건 코드의 약속일 뿐이다. 잡이 겹쳐 돌아
+    둘 다 "없음"을 본 경우에 두 번째 INSERT를 막는 것은 이 제약뿐이라 제약을 직접 찌른다.
+    """
+    uid = await _seed_user(db_session, interests=[])
+    other = User(email="other@x.com", nickname="other")
+    db_session.add(other)
+    await db_session.commit()
+    other_id = other.id  # rollback 뒤에는 ORM 객체가 만료되므로 값을 미리 꺼내 둔다
+    repo = DigestRepository(db_session)
+    day = date(2026, 1, 1)
+
+    await repo.create(user_id=uid, digest_date=day)
+    # 제약은 (유저, 날짜) 쌍에 걸린다 — 날짜만 같거나 유저만 같은 것은 허용
+    await repo.create(user_id=uid, digest_date=date(2026, 1, 2))
+    await repo.create(user_id=other_id, digest_date=day)
+    await db_session.commit()
+
+    with pytest.raises(IntegrityError, match="uq_user_digest_date"):
+        await repo.create(user_id=uid, digest_date=day)
+    await db_session.rollback()
+
+    rows = (await verify_session.execute(select(Digest.user_id, Digest.digest_date))).all()
+    assert sorted(tuple(r) for r in rows) == [
+        (uid, day),
+        (uid, date(2026, 1, 2)),
+        (other_id, day),
+    ]
+
+
+async def test_scoring_selection_and_sent_status_persisted(db_session, verify_session):
     cid_match = await _seed_content(db_session, keywords=["ai", "수출통제"], hash_="m")
     await _seed_content(db_session, keywords=["스포츠"], hash_="n")  # 미겹침 → 제외
     uid = await _seed_user(db_session, interests=["ai", "수출통제"])
@@ -64,11 +98,25 @@ async def test_scoring_selection_and_send_idempotency(db_session):
     )
     await db_session.commit()
 
-    # 발송 처리 → 같은 날 다이제스트는 sent로 조회 (재발송 방지의 근거)
-    await repo.mark_sent(digest_id=digest.id, sent_at=datetime.now(UTC))
+    # 발송 처리 → 같은 날 다이제스트는 sent로 조회 (재발송 방지의 근거).
+    # 쓴 세션으로 다시 읽으면 identity map의 객체를 돌려받을 뿐이라, 다른 커넥션에서
+    # get_by_date를 불러 "DB에 sent로 남았는가"를 본다.
+    sent_at = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    await repo.mark_sent(digest_id=digest.id, sent_at=sent_at)
     await db_session.commit()
-    again = await repo.get_by_date(user_id=uid, digest_date=date(2026, 1, 1))
-    assert again is not None and again.status == "sent"
+    again = await DigestRepository(verify_session).get_by_date(
+        user_id=uid, digest_date=date(2026, 1, 1)
+    )
+    assert again is not None
+    assert (again.status, again.sent_at) == ("sent", sent_at)
+    assert (
+        await DigestRepository(verify_session).get_by_date(
+            user_id=uid, digest_date=date(2026, 1, 2)
+        )
+        is None
+    )  # 날짜가 다르면 별개 — 다음 날 발송을 막지 않는다
+    stored = (await verify_session.execute(select(DigestItem.content_id, DigestItem.score))).all()
+    assert [tuple(r) for r in stored] == [(cid_match, 1.0)]
 
 
 async def test_dead_letter_upsert_and_park(db_session):

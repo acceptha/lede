@@ -3,8 +3,12 @@
 - async httpx로 localhost:11434/api/chat 호출 (sync 블로킹 없음)
 - Ollama의 JSON 스키마 `format`으로 구조화 출력(summary_lines/keywords) 강제
 - 로컬 실행이라 비용 $0, rate limit 없음
-- 연결 실패·타임아웃·5xx는 LLMTransientError(서버가 꺼져 있을 뿐 글 탓이 아님),
-  4xx와 잘못된 출력은 LLMError(이 글·이 요청의 문제)
+- 예외는 "다시 하면 될 일인가"로 나눈다 (DESIGN §5 "LLM 오류 분류"):
+  연결 실패·타임아웃·5xx → LLMTransientError(서버가 꺼져 있을 뿐 글 탓이 아님),
+  429 → LLMRateLimitError(잡 단위 full jitter 재시도),
+  그 외 4xx와 잘못된 출력(JSON이 아닌 본문·엉뚱한 모양 포함) → LLMError(이 글·이 요청의 문제)
+- 어떤 응답이 와도 LLMError 계열만 밖으로 나간다 — 파이프라인은 그 계열만 잡으므로,
+  다른 예외가 새면 글 한 건이 배치 전체를 멈춘다(실패 격리 위반)
 - usage(토큰)·소요 시간을 구조화 로깅 (cost=0)
 """
 
@@ -13,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from app.llm.provider import LLMError, LLMTransientError
+from app.llm.provider import LLMError, LLMRateLimitError, LLMTransientError
 from app.llm.schema import LLMSummary
 
 logger = logging.getLogger("lede.llm.ollama")
@@ -35,9 +39,17 @@ _SYSTEM = (
 )
 
 
-def _parse_response(data: dict[str, Any]) -> LLMSummary:
-    """Ollama /api/chat 응답(dict) → LLMSummary. content는 스키마에 맞는 JSON 문자열."""
-    content = (data.get("message") or {}).get("content")
+def _parse_response(data: Any) -> LLMSummary:
+    """Ollama /api/chat 응답 → LLMSummary. content는 스키마에 맞는 JSON 문자열.
+
+    data는 resp.json()의 결과라 무엇이든 올 수 있다(list, 문자열, null…). dict라고 믿고
+    .get()을 부르면 AttributeError가 나는데, 그건 LLMError가 아니라서 파이프라인이 잡지
+    못한다. 그래서 모양부터 확인하고, 어긋나면 영구 오류(LLMError)로 바꾼다.
+    """
+    if not isinstance(data, dict):
+        raise LLMError(f"ollama returned non-object JSON ({type(data).__name__})")
+    message = data.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
     if not content:
         raise LLMError(f"ollama returned no content (keys={list(data)})")
     try:
@@ -47,10 +59,25 @@ def _parse_response(data: dict[str, Any]) -> LLMSummary:
 
 
 def _to_llm_error(exc: httpx.HTTPError) -> LLMError:
-    """httpx 예외 → 파이프라인 예외. 4xx만 영구 오류, 나머지는 일시 장애."""
-    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
-        return LLMError(f"ollama request rejected: {exc!r}")
+    """httpx 예외 → 파이프라인 예외 (분류 기준은 app/llm/provider.py, Anthropic과 동일).
+
+    429 → LLMRateLimitError, 그 외 4xx → LLMError(영구), 나머지 → LLMTransientError.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        # 429는 4xx지만 "요청이 잘못됐다"가 아니라 "지금은 바쁘다"는 뜻이다. 영구 오류로
+        # 두면 멀쩡한 글이 dead-letter에 쌓여 park된다. 로컬 Ollama는 보통 429를 주지
+        # 않지만, 앞단에 프록시·게이트웨이를 두거나 원격 Ollama를 쓰면 올 수 있다.
+        if status == 429:
+            return LLMRateLimitError(f"ollama rate limited: {exc!r}")
+        if status < 500:
+            return LLMError(f"ollama request rejected: {exc!r}")
     return LLMTransientError(f"ollama unavailable: {exc!r}")
+
+
+def _ns_to_ms(value: Any) -> int:
+    """total_duration(나노초) → 밀리초. 숫자가 아니면 0 — 로깅 때문에 요약을 버리지 않는다."""
+    return int(value) // 1_000_000 if isinstance(value, int | float) else 0
 
 
 class OllamaProvider:
@@ -62,6 +89,7 @@ class OllamaProvider:
         num_ctx: int = 8192,
         num_gpu: int | None = None,
         timeout: float = 120.0,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._model = model
         self._options: dict[str, Any] = {"temperature": 0, "num_ctx": num_ctx}
@@ -69,7 +97,11 @@ class OllamaProvider:
             self._options["num_gpu"] = num_gpu
         # 클라이언트는 한 번 만들어 재사용한다(커넥션 재사용). 첫 호출은 모델을 메모리에
         # 로딩하느라 느릴 수 있어 타임아웃을 넉넉히 둔다.
-        self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout)
+        # transport는 테스트용 주입구다(httpx.MockTransport). None이면 httpx 기본 전송을
+        # 쓰므로 운영 동작은 그대로다. 덕분에 네트워크 없이 summarize() 본체를 검증한다.
+        self._client = httpx.AsyncClient(
+            base_url=base_url.rstrip("/"), timeout=timeout, transport=transport
+        )
 
     async def summarize(self, *, title: str, body: str) -> LLMSummary:
         payload = {
@@ -88,12 +120,22 @@ class OllamaProvider:
         try:
             resp = await self._client.post("/api/chat", json=payload)
             resp.raise_for_status()
-            data = resp.json()
         except httpx.HTTPError as exc:
             raise _to_llm_error(exc) from exc
 
+        # 200인데 본문이 JSON이 아닌 경우(잘린 응답, 프록시의 HTML 오류 페이지 등).
+        # JSONDecodeError·UnicodeDecodeError는 둘 다 ValueError의 하위 클래스이고
+        # httpx.HTTPError가 아니라서 위 except에 걸리지 않는다. "잘못된 구조화 출력"이므로
+        # 영구 오류다 — 바로 park되지는 않고 DEADLETTER_MAX_ATTEMPTS회까지 다시 시도된다.
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise LLMError(f"ollama returned non-JSON body: {exc}") from exc
+
+        summary = _parse_response(data)
+        # 파싱을 통과했으므로 data는 dict다 — 로깅이 모양 때문에 터질 일이 없다.
         self._log_usage(data)
-        return _parse_response(data)
+        return summary
 
     async def aclose(self) -> None:
         """워커 종료 시 HTTP 커넥션을 닫는다."""
@@ -108,7 +150,7 @@ class OllamaProvider:
                 "model": self._model,
                 "prompt_tokens": data.get("prompt_eval_count"),
                 "eval_tokens": data.get("eval_count"),
-                "total_ms": (data.get("total_duration") or 0) // 1_000_000,
+                "total_ms": _ns_to_ms(data.get("total_duration")),
                 "cost_usd": 0,  # 로컬 실행
             },
         )

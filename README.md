@@ -135,11 +135,30 @@ docker compose up -d --build          # 전체 스택
 uv sync --extra dev                   # 로컬 개발 환경 (uv.lock 고정 버전)
 pytest                                # 전체 테스트 (실 LLM 호출 0회)
 pytest -x -q tests/test_worker.py     # 워커 잡(재시도 변환) 빠른 검증
-TEST_DATABASE_URL=... pytest -m integration   # 실 Postgres 통합 테스트
 alembic upgrade head                  # 마이그레이션
 ruff check . && ruff format .         # 린트 + 포맷
 mypy                                  # 정적 타입 검사 (Protocol 구현체 정합성)
 ```
+
+### 테스트
+
+`pytest`만 실행하면 단위 테스트만 돌고 통합 테스트(`tests/integration/`)는 skip된다. 통합 테스트는 실 Postgres가 필요하다.
+
+```bash
+# 1) 테스트 전용 DB 만들기 (최초 1회) — compose의 postgres는 `lede`만 만든다
+docker compose up -d postgres
+docker compose exec postgres psql -U lede -d lede -c "CREATE DATABASE lede_test"
+
+# 2) 통합 테스트 실행 (host에서 compose postgres는 5433 포트)
+TEST_DATABASE_URL=postgresql+asyncpg://lede:lede@localhost:5433/lede_test uv run pytest -m integration
+```
+
+PowerShell에서는 `$env:TEST_DATABASE_URL = "postgresql+asyncpg://lede:lede@localhost:5433/lede_test"; uv run pytest -m integration`.
+
+- **DB 이름은 반드시 `_test`로 끝나야 한다.** 통합 테스트는 매 테스트마다 전 테이블을 `TRUNCATE`하므로, 개발 DB(`lede`)를 가리키면 실행을 시작하기 전에 중단한다.
+- 스키마는 테스트 세션이 시작될 때 `alembic upgrade head`로 만든다 — 마이그레이션이 깨지면 로컬에서도 드러난다.
+- CI(`CI` 환경변수)에서는 `TEST_DATABASE_URL`이 없으면 skip이 아니라 실패한다(통합 테스트 0건이 초록불로 보이는 것 방지).
+- provider 환경변수는 테스트에서 `fake`로 고정되고, 로컬이 아닌 호스트로의 연결은 테스트 실패로 처리된다 — `.env`가 `ollama`/`anthropic`이어도 실호출 0회.
 
 ---
 

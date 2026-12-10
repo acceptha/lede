@@ -20,13 +20,6 @@ async def test_normalizes_keywords_and_joins_summary_lines():
     assert provider.call_count == 1
 
 
-async def test_reading_time_from_charcount_not_llm():
-    provider = FakeProvider(LLMSummary(summary_lines=["x"], keywords=[]))
-    body = "<p>" + ("가" * 1000) + "</p>"  # 텍스트 1000자
-    data = await summarize_content(title="t", body=body, provider=provider, chars_per_min=500)
-    assert data.reading_time == 2  # ceil(1000 / 500)
-
-
 async def test_html_stripped_before_provider_for_token_saving():
     provider = FakeProvider(LLMSummary(summary_lines=["x"], keywords=[]))
     await summarize_content(

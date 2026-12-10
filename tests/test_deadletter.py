@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 
+from app.db.session import get_session
 from app.deadletter.router import get_deadletter_repo
 from app.main import app
 
@@ -36,10 +37,33 @@ class FakeDeadLetterRepo:
         return len(self._rows) < before
 
 
+class FakeSession:
+    """세션 대역 — commit 호출 횟수만 센다.
+
+    FakeDeadLetterRepo는 리스트를 바로 고치므로, 라우터가 commit을 빼먹어도 "지워진
+    것처럼" 보인다. 실제 DB에서는 commit이 없으면 요청이 끝날 때 삭제가 롤백된다.
+    그 차이를 잡으려면 commit 자체를 관찰해야 한다.
+    """
+
+    def __init__(self) -> None:
+        self.commits = 0
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
 @pytest.fixture
-def client_with_rows():
+def session():
+    return FakeSession()
+
+
+@pytest.fixture
+def client_with_rows(session):
     def _make(rows):
         app.dependency_overrides[get_deadletter_repo] = lambda: FakeDeadLetterRepo(rows)
+        # 세션도 바꿔 끼운다. 그대로 두면 라우터가 진짜 SessionFactory 세션에 commit한다
+        # (연결을 맺지 않아 조용히 통과할 뿐, 아무것도 검증하지 못한다).
+        app.dependency_overrides[get_session] = lambda: session
         return TestClient(app)
 
     yield _make
@@ -72,5 +96,33 @@ def test_release_dead_letter_removes_row(client_with_rows):
     assert client.get("/dead-letters").json() == []
 
 
-def test_release_unknown_dead_letter_is_404(client_with_rows):
-    assert client_with_rows([]).delete("/dead-letters/999").status_code == 404
+def test_release_dead_letter_commits_exactly_once(client_with_rows, session):
+    # 삭제는 commit돼야 DB에 남는다. router에서 session.commit()을 지우면 여기서 실패한다.
+    client = client_with_rows([_Row("summarize", 7, "bad output", 3, id=5)])
+    assert client.delete("/dead-letters/5").status_code == 204
+    assert session.commits == 1
+
+
+def test_release_unknown_dead_letter_is_404(client_with_rows, session):
+    resp = client_with_rows([]).delete("/dead-letters/999")
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "dead-letter 없음"}
+    assert session.commits == 0  # 지운 게 없으면 commit할 것도 없다
+
+
+def test_release_does_not_touch_other_rows(client_with_rows, session):
+    rows = [_Row("summarize", 7, "a", 3, id=5), _Row("summarize", 8, "b", 3, id=6)]
+    client = client_with_rows(rows)
+    assert client.delete("/dead-letters/5").status_code == 204
+    assert [r["id"] for r in client.get("/dead-letters").json()] == [6]
+    assert session.commits == 1  # 조회(GET)는 commit하지 않는다
+
+
+def test_release_with_non_integer_id_is_422(client_with_rows, session):
+    # 경로 인자 검증은 FastAPI가 한다 — repo에 닿기 전에 422로 끝나고 commit도 없다
+    rows = [_Row("summarize", 7, "bad output", 3, id=5)]
+    resp = client_with_rows(rows).delete("/dead-letters/abc")
+    assert resp.status_code == 422
+    assert resp.json()["detail"][0]["loc"] == ["path", "dead_letter_id"]
+    assert len(rows) == 1
+    assert session.commits == 0

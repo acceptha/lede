@@ -100,10 +100,29 @@ def _patch_summarize(monkeypatch, result: SummarizeResult) -> None:
     monkeypatch.setattr(w, "summarize_pending_contents", fake)
 
 
-async def test_summarize_rate_limited_retries_job(monkeypatch):
+@pytest.mark.parametrize("job_try", [1, 2, 3])
+async def test_summarize_rate_limited_retries_job_with_full_jitter(monkeypatch, job_try):
     _patch_summarize(monkeypatch, SummarizeResult(summarized=1, rate_limited=True))
-    with pytest.raises(Retry):
-        await w.summarize_pending(_ctx(job_try=1))
+    # jitter는 무작위라 값을 단언할 수 없다 → 워커가 보는 full_jitter를 고정값으로 바꿔
+    # "그 값이 Retry의 defer로 실려 가는지"와 "몇 번째 시도로 불렀는지"를 본다.
+    # 이게 없으면 defer가 빠지거나 결정론적 백오프로 바뀌어도 Retry만 나면 통과한다.
+    seen: list[int] = []
+
+    def fake_jitter(attempt: int) -> float:
+        seen.append(attempt)
+        return 1.234
+
+    def forbidden(attempt: int) -> float:
+        raise AssertionError("LLM 재시도 경로는 결정론적 백오프를 쓰지 않는다 (DESIGN §5)")
+
+    monkeypatch.setattr(w, "full_jitter", fake_jitter)
+    monkeypatch.setattr(w, "deterministic_backoff", forbidden)
+
+    with pytest.raises(Retry) as excinfo:
+        await w.summarize_pending(_ctx(job_try=job_try))
+
+    assert seen == [job_try]  # 시도 횟수가 그대로 넘어가야 상한이 지수로 자란다
+    assert excinfo.value.defer_score == 1234  # arq는 defer를 ms 정수로 보관한다
 
 
 async def test_summarize_rate_limited_on_last_try_returns_instead_of_failing(monkeypatch):

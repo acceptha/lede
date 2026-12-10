@@ -6,8 +6,9 @@
 
 from functools import lru_cache
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, RedisDsn
+from pydantic import Field, RedisDsn, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -57,6 +58,24 @@ class Settings(BaseSettings):
     schedule_hour: int = Field(default=8, ge=0, le=23)
     schedule_minute: int = Field(default=0, ge=0, le=59)
     schedule_timezone: str = "Asia/Seoul"
+
+    @field_validator("schedule_timezone")
+    @classmethod
+    def _timezone_must_be_loadable(cls, value: str) -> str:
+        """IANA 타임존 이름인지 기동 시점에 확인한다.
+
+        str로만 받으면 오타(`Asia/Seoull`)가 설정 로드를 통과하고, 스케줄러가 뜨거나
+        워커가 다이제스트 날짜를 구하는 순간에야 터진다. 위 Literal들과 같은 취지로
+        기동 시점의 ValidationError로 앞당긴다. 실제로 쓰는 쪽(app/clock.py)과 같은
+        방법(ZoneInfo 로드)으로 확인해야 "검증은 통과했는데 실행은 실패"가 없다.
+        """
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            # ZoneInfoNotFoundError: 없는 이름. ValueError: 빈 문자열·`../` 같은 잘못된 키.
+            # OSError: 키가 디렉터리를 가리킬 때(`Asia`) 플랫폼에 따라 나온다.
+            raise ValueError(f"알 수 없는 타임존: {value!r} (예: Asia/Seoul, UTC)") from exc
+        return value
 
     # dead-letter — 요약 실패가 이 횟수 이상이면 park(재시도 제외) (DESIGN §5)
     deadletter_max_attempts: int = Field(default=3, gt=0)
