@@ -41,6 +41,14 @@ class Settings(BaseSettings):
 
     # --- 수집 — 소스별 최대 시도 횟수 (결정론적 백오프, DESIGN §5) ---
     collect_max_tries: int = Field(default=3, gt=0)
+    # 피드 한 건의 크기 상한(바이트, 압축을 푼 뒤 기준). 넘으면 그 소스는 실패로 처리하고
+    # 재시도하지 않는다. feedparser는 문서 크기의 약 4.2배 메모리를 쓰고 파싱하는 동안
+    # 이벤트 루프를 막는다(실측: 18 MB 피드 → 약 92 MB, 4.9초). 기본 5 MB는 측정한 가장 큰
+    # 현실적 피드(50건 × 8,500자 = 0.63 MB)의 약 8배다. 근거는 app/collect/rss.py.
+    collect_max_feed_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
+    # 피드 한 건을 받는 전체 시간 상한(초). httpx의 타임아웃(15초)은 읽기 사이의 간격만
+    # 재므로, 조금씩 흘려보내는 서버가 잡 타임아웃(1800초)까지 수집을 붙잡을 수 있다.
+    collect_fetch_timeout_seconds: float = Field(default=30.0, gt=0)
 
     # --- LLM provider — 기본은 가짜 provider(비용 0). 공급자 선택 근거는 DESIGN §11 ---
     # ANTHROPIC_API_KEY는 SDK가 env에서 직접 읽음 — Settings에 두지 않음(로깅 유출 방지)

@@ -81,13 +81,20 @@ async def ping(ctx: dict) -> str:
 async def collect_feeds(ctx: dict) -> dict:
     """등록된 모든 RSS 소스를 수집한다. 소스 실패는 격리되고 잡은 실패하지 않는다."""
     client: httpx.AsyncClient = ctx["http_client"]
+    settings = _settings(ctx)
 
     async def fetch(url: str) -> bytes:
-        return await fetch_feed(url, client)
+        # 피드 한 건의 크기·전체 시간 상한 (근거는 app/collect/rss.py)
+        return await fetch_feed(
+            url,
+            client,
+            max_bytes=settings.collect_max_feed_bytes,
+            total_timeout=settings.collect_fetch_timeout_seconds,
+        )
 
     async with ctx["session_factory"]() as session:
         summary = await collect_all_sources(
-            session, fetch=fetch, max_tries=_settings(ctx).collect_max_tries
+            session, fetch=fetch, max_tries=settings.collect_max_tries
         )
     return summary.as_dict()
 

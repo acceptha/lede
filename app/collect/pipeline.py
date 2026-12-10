@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.collect.repository import SqlContentSink, list_source_feeds
-from app.collect.rss import FeedFetchError
+from app.collect.rss import FeedFetchError, FeedTooLargeError
 from app.collect.service import FetchFn, collect_source
 from app.retry import deterministic_backoff
 
@@ -60,7 +60,8 @@ async def collect_all_sources(
                     source_id=feed.source_id, feed_url=feed.feed_url, fetch=fetch, sink=sink
                 )
             except FeedFetchError as exc:
-                if attempt < max_tries:
+                # 크기 상한 초과는 다시 받아도 같은 크기다 — 백오프를 기다리지 않고 바로 포기한다.
+                if attempt < max_tries and not isinstance(exc, FeedTooLargeError):
                     await sleep(deterministic_backoff(attempt))
                     continue
                 failed += 1
