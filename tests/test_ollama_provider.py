@@ -49,7 +49,23 @@ def test_malformed_json_raises_llm_error():
 def test_empty_summary_lines_raise_llm_error():
     # 스키마가 빈 요약을 거부 → 저장(영구 캐시)되지 않고 dead-letter 경로로 간다
     with pytest.raises(LLMError):
-        _parse_response({"message": {"content": '{"summary_lines": [], "keywords": []}'}})
+        _parse_response({"message": {"content": '{"summary_lines": [], "keywords": ["docker"]}'}})
+
+
+@pytest.mark.parametrize("keywords", ["[]", '["", " "]'])
+def test_zero_keywords_raise_llm_error(keywords):
+    # 키워드 0개 요약은 어떤 관심사에도 뽑히지 않는다 — 캐시되기 전에 영구 오류로 드러낸다
+    content = f'{{"summary_lines": ["가"], "keywords": {keywords}}}'
+    with pytest.raises(LLMError):
+        _parse_response({"message": {"content": content}})
+
+
+def test_slightly_off_output_is_repaired_not_rejected():
+    # temperature 0이라 거부된 출력은 재시도해도 똑같이 나온다 → 뜻이 온전하면 고쳐서 받는다
+    content = '{"summary_lines": ["첫째\\n둘째", "셋째", "넷째"], "keywords": ["Docker", "도커"]}'
+    result = _parse_response({"message": {"content": content}})
+    assert result.summary_lines == ["첫째", "둘째", "셋째"]
+    assert result.keywords == ["docker"]
 
 
 # --- 예외 분류: 서버가 꺼진 것(일시)과 요청이 거부된 것(영구)을 구분 -----------

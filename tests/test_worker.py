@@ -5,9 +5,10 @@
 본체(수집·요약·발송)의 동작은 실 DB로 tests/integration/test_pipeline_jobs.py가 검증한다.
 """
 
+import asyncio
 import inspect
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from arq import Retry
@@ -53,14 +54,18 @@ class FakeRedis:
     """ctx["redis"](Arq 풀) 대역 — enqueue_job 호출을 그대로 적어 둔다.
 
     duplicate=True면 Arq가 같은 job id를 만났을 때처럼 None을 돌려준다.
+    down=True면 Redis 장애처럼 enqueue가 예외를 낸다.
     """
 
-    def __init__(self, *, duplicate: bool = False) -> None:
+    def __init__(self, *, duplicate: bool = False, down: bool = False) -> None:
         self.calls: list[tuple[str, tuple, dict]] = []
         self._duplicate = duplicate
+        self._down = down
 
     async def enqueue_job(self, function: str, *args, **kwargs):
         self.calls.append((function, args, kwargs))
+        if self._down:
+            raise ConnectionError("redis down")
         return None if self._duplicate else object()
 
 
@@ -125,6 +130,21 @@ async def test_run_pipeline_runs_steps_then_enqueues_digest_job_once(monkeypatch
     }
 
 
+async def test_run_pipeline_does_not_enqueue_digest_when_summarize_was_skipped(monkeypatch):
+    # 다른 실행이 요약 중이라 건너뛴 실행이 다이제스트를 걸면, 그 실행의 요약이 끝나기
+    # 전에 오늘 메일이 나간다. 다이제스트는 요약을 실제로 한 실행이 건다.
+    async def skipped(ctx):
+        return {"summarized": 0, "skipped_concurrent": True}
+
+    _patch_steps(monkeypatch, summarize=skipped)
+    redis = FakeRedis()
+
+    result = await w.run_pipeline(_ctx() | {"redis": redis}, "2026-12-10")
+
+    assert redis.calls == []
+    assert result["digest"]["enqueued"] is False
+
+
 async def test_run_pipeline_skips_embedding_when_strategy_does_not_use_it(monkeypatch):
     calls = _patch_steps(monkeypatch)
     ctx = _ctx(scoring_strategy="jaccard") | {"redis": FakeRedis()}
@@ -148,6 +168,93 @@ async def test_run_pipeline_does_not_enqueue_digest_when_summarize_retries(monke
         await w.run_pipeline(_ctx() | {"redis": redis}, "2026-12-10")
 
     assert redis.calls == []
+
+
+DIGEST_ENQUEUE = ("build_and_send_digest", ("2026-12-10",), {"_job_id": "digest:2026-12-10"})
+
+
+async def test_run_pipeline_enqueues_digest_when_a_step_fails_unexpectedly(monkeypatch):
+    # Arq는 Retry가 아닌 예외를 재시도하지 않는다. 여기서 걸지 않으면 그날은 다이제스트가
+    # 없다 — 그때까지 커밋된 요약이 있는데도. 원래 예외는 그대로 올라가 잡이 실패로 남는다.
+    async def crash(ctx):
+        raise ValueError("bug in summarize")
+
+    calls = _patch_steps(monkeypatch, summarize=crash)
+    redis = FakeRedis()
+
+    with pytest.raises(ValueError, match="bug in summarize"):
+        await w.run_pipeline(_ctx(scoring_strategy="embedding") | {"redis": redis}, "2026-12-10")
+
+    assert calls == ["collect", "summarize"]  # 실패한 단계 뒤(임베딩)는 돌지 않는다
+    assert redis.calls == [DIGEST_ENQUEUE]  # 정상 종료 때와 같은 이름·날짜·job id로 한 번
+
+
+async def test_run_pipeline_enqueues_digest_when_collect_fails(monkeypatch):
+    # 새 요약이 0건이어도 건다 — 다이제스트 잡은 밀린 pending 재발송과 이미 있는 요약을 맡는다.
+    _patch_steps(monkeypatch)
+
+    async def crash(ctx):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(w, "collect_feeds", crash)
+    redis = FakeRedis()
+
+    with pytest.raises(RuntimeError, match="db down"):
+        await w.run_pipeline(_ctx() | {"redis": redis})
+
+    assert len(redis.calls) == 1
+
+
+async def test_run_pipeline_enqueues_digest_when_its_own_deadline_passes(monkeypatch):
+    # 자체 기한(Arq 잡 타임아웃보다 60초 이르다)을 넘기면 TimeoutError — 일반 예외 경로라
+    # 다이제스트 잡이 걸린다. Arq의 타임아웃은 CancelledError로 보여 종료와 구분되지 않는다.
+    async def slow(ctx):
+        await asyncio.sleep(10)
+
+    _patch_steps(monkeypatch, summarize=slow)
+    monkeypatch.setattr(w, "PIPELINE_DEADLINE_SECONDS", 0.01)
+    redis = FakeRedis()
+
+    with pytest.raises(TimeoutError):
+        await w.run_pipeline(_ctx() | {"redis": redis}, "2026-12-10")
+
+    assert redis.calls == [DIGEST_ENQUEUE]
+
+
+async def test_pipeline_deadline_ends_before_arq_job_timeout():
+    # 자체 기한이 Arq 타임아웃보다 늦으면 위 경로는 영영 타지 않는다(Arq가 먼저 취소한다).
+    assert w.WorkerSettings.job_timeout == w.JOB_TIMEOUT_SECONDS
+    assert 0 < w.PIPELINE_DEADLINE_SECONDS < w.JOB_TIMEOUT_SECONDS
+
+
+async def test_run_pipeline_does_not_enqueue_digest_when_cancelled(monkeypatch):
+    # 취소(워커 종료)면 Arq가 이 잡을 다시 돌린다(arq/worker.py "cancelled, will be run
+    # again"). Retry와 같은 이유로 지금 걸지 않는다 — 다시 돈 실행이 끝에서 건다.
+    async def cancelled(ctx):
+        raise asyncio.CancelledError
+
+    _patch_steps(monkeypatch, summarize=cancelled)
+    redis = FakeRedis()
+
+    with pytest.raises(asyncio.CancelledError):
+        await w.run_pipeline(_ctx() | {"redis": redis}, "2026-12-10")
+
+    assert redis.calls == []
+
+
+async def test_run_pipeline_raises_original_error_even_if_enqueue_fails_too(monkeypatch):
+    # 단계도 실패하고 큐 등록도 실패(Redis 장애)한 경우. 올라가는 것은 원래 예외여야 한다 —
+    # 큐 등록의 예외가 덮으면 잡 실패 기록에서 진짜 원인이 사라진다.
+    async def crash(ctx):
+        raise ValueError("bug in summarize")
+
+    _patch_steps(monkeypatch, summarize=crash)
+    redis = FakeRedis(down=True)
+
+    with pytest.raises(ValueError, match="bug in summarize"):
+        await w.run_pipeline(_ctx() | {"redis": redis}, "2026-12-10")
+
+    assert len(redis.calls) == 1  # 시도는 했다
 
 
 async def test_run_pipeline_enqueues_digest_when_last_try_was_rate_limited(monkeypatch):
@@ -398,14 +505,19 @@ async def test_summarize_without_rate_limit_returns_result(monkeypatch):
             summarize_max_chars=4000,
             summarize_batch_limit=9,
             deadletter_max_attempts=2,
+            deadletter_retry_interval_hours=6,
         )
     )
-    # 본체에는 기본값이 없다 — 네 값 모두 ctx의 설정에서 건너가야 한다
+    # 기준 시각은 잡이 정해 넘긴다. 값은 실제 시각이라 "지금 근처의 aware datetime"인지만 본다
+    now = seen.pop("now")
+    assert abs(datetime.now(UTC) - now) < timedelta(minutes=1)
+    # 본체에는 기본값이 없다 — 설정에서 온 값이 모두 ctx에서 건너가야 한다
     assert seen == {
         "chars_per_min": 321,
         "max_chars": 4000,
         "batch_limit": 9,
         "deadletter_max_attempts": 2,
+        "deadletter_retry_interval": timedelta(hours=6),  # 설정은 시간, 본체는 timedelta
     }
     assert result == {
         "summarized": 2,
@@ -413,7 +525,17 @@ async def test_summarize_without_rate_limit_returns_result(monkeypatch):
         "failed": 1,
         "deferred": 0,
         "rate_limited": False,
+        "skipped_concurrent": False,
     }
+
+
+async def test_summarize_skipped_for_concurrent_run_is_reported_not_retried(monkeypatch):
+    # 다른 요약 실행이 진행 중이면 본체는 아무것도 하지 않고 돌아온다. 잡은 그것을
+    # 재시도하지 않고(진행 중인 실행이 처리한다) 결과에 그대로 싣는다.
+    _patch_summarize(monkeypatch, SummarizeResult(skipped_concurrent=True))
+    result = await w.summarize_pending(_ctx())
+    assert result["skipped_concurrent"] is True
+    assert result["summarized"] == 0
 
 
 # --- build_and_send_digest: 발송·관심사 임베딩 실패 → 결정론적 백오프 재시도 ---
@@ -485,6 +607,10 @@ async def test_digest_unexpected_error_is_not_turned_into_retry(monkeypatch):
             DigestResult(status="sent", digest_id=7, items=3),
             {"status": "sent", "digest_id": 7, "items": 3},
         ),
+        (  # 밀린 다이제스트를 다시 보낸 실행에만 resent 키가 생긴다
+            DigestResult(status="sent", digest_id=7, items=3, resent=2),
+            {"status": "sent", "digest_id": 7, "items": 3, "resent": 2},
+        ),
     ],
 )
 async def test_digest_result_becomes_dict_with_only_relevant_keys(monkeypatch, result, payload):
@@ -508,6 +634,21 @@ async def test_digest_passes_settings_from_ctx(monkeypatch):
     assert seen["top_n"] == 2
     assert seen["candidate_days"] == 3
     assert seen["user_email"] == "someone@example.com"
+
+
+async def test_digest_passes_schedule_timezone_and_a_clock_not_a_timestamp(monkeypatch):
+    seen = _patch_digest(monkeypatch, DigestResult(status="skipped_no_items"))
+
+    await w.build_and_send_digest(_ctx(schedule_timezone="UTC"), "2026-12-10")
+
+    # 후보 기간의 시작은 digest_date의 0시(스케줄 타임존)에서 계산한다 → 타임존이 건너가야 한다
+    assert seen["timezone"] == "UTC"
+    # 시각 값이 아니라 "지금"을 돌려주는 함수다 — sent_at을 발송 뒤에 재기 위해서다.
+    # 잡 시작 때 잰 값(now)을 넘기던 인자는 없어야 한다.
+    assert "now" not in seen
+    stamped = seen["clock"]()
+    assert stamped.tzinfo is not None
+    assert abs(datetime.now(UTC) - stamped) < timedelta(minutes=1)
 
 
 async def test_digest_date_argument_is_used(monkeypatch):

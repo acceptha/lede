@@ -2,13 +2,73 @@
 
 select_pending_contents: 아직 요약 없는 콘텐츠만 → 이미 요약된 글은 다시 안 부른다(캐싱).
 add_if_absent: ON CONFLICT(content_id) DO NOTHING → 재실행해도 중복 요약 0건.
+summarize_run_lock: 요약 실행을 한 번에 하나로 — 겹친 실행이 같은 글로 LLM을 두 번 부르지 않게.
 """
 
-from sqlalchemy import select
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.db.models import Content, Summary
+
+# 요약 실행 락의 advisory lock 키. Postgres advisory lock은 데이터베이스 안에서 bigint 키
+# 하나로 구분되며 테이블·행과 무관하다. 값 자체에 뜻은 없고("lede" ASCII 0x6C656465 +
+# 일련번호 1), 이 코드베이스에서 advisory lock을 쓰는 다른 곳과 겹치지만 않으면 된다.
+SUMMARIZE_LOCK_KEY = 0x6C656465_00000001
+
+
+@asynccontextmanager
+async def summarize_run_lock(session: AsyncSession) -> AsyncIterator[bool]:
+    """요약 실행 락을 시도한다. 잡았으면 True, 다른 실행이 잡고 있으면 False(기다리지 않음).
+
+    막으려는 것: 수동으로 건 run_pipeline·summarize_pending이 스케줄 실행과 겹치면 두
+    실행이 같은 "요약 없는 글" 목록을 읽고 글마다 LLM을 한 번씩 더 부른다. 행은 UNIQUE가
+    하나로 막아 주지만 LLM 비용은 이미 두 번 나갔다(DESIGN §9 "재요약 0회").
+
+    왜 세션 수준 advisory lock인가:
+    - 트랜잭션 수준 락(pg_advisory_xact_lock)은 커밋에서 풀린다. 요약은 건별 커밋이라
+      첫 글이 끝나는 순간 락이 사라진다.
+    - 행 락(SELECT ... FOR UPDATE SKIP LOCKED)도 트랜잭션에 묶인다. 글을 잡아 두려면
+      LLM을 기다리는 동안 트랜잭션을 열어 둬야 하는데, 그것은 건별 커밋으로 피한 일이다.
+    - 락 표시를 테이블에 적는 방식은 프로세스가 죽으면 표시가 남아 사람이 풀어야 한다.
+      세션 수준 락은 커넥션이 끊기면(프로세스 종료·잡 타임아웃 뒤 워커 재시작) 서버가 푼다.
+
+    왜 전용 커넥션인가: 세션 수준 락은 "그 커넥션"이 쥔다. 작업 세션은 커밋할 때마다
+    커넥션을 풀에 돌려주고 다음 문에서 다른 커넥션을 받을 수 있어, 락을 쥔 커넥션이
+    남의 손에 가거나 unlock이 엉뚱한 커넥션에서 실행된다. 그래서 실행 내내 붙잡고 있는
+    커넥션을 하나 따로 쓴다(풀에서 1개 더 차지). AUTOCOMMIT으로 여는 이유는 그 커넥션이
+    "idle in transaction"으로 수십 분 남아 VACUUM을 막지 않게 하려는 것이다.
+
+    풀에 돌려주는 것만으로는 락이 풀리지 않으므로(커넥션은 살아 있다) finally에서 직접
+    푼다. 푸는 데 실패하면 커넥션을 버린다 — 끊긴 커넥션의 락은 서버가 정리한다.
+    """
+    engine = session.bind
+    if isinstance(engine, AsyncConnection):  # 세션이 커넥션에 묶인 경우 → 그 엔진에서 새로 연다
+        engine = engine.engine
+    if engine is None:
+        raise RuntimeError("summarize_run_lock: 세션에 엔진이 묶여 있지 않다")
+
+    async with engine.connect() as conn:
+        await conn.execution_options(isolation_level="AUTOCOMMIT")
+        acquired = bool(
+            await conn.scalar(
+                text("SELECT pg_try_advisory_lock(:key)"), {"key": SUMMARIZE_LOCK_KEY}
+            )
+        )
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    await conn.execute(
+                        text("SELECT pg_advisory_unlock(:key)"), {"key": SUMMARIZE_LOCK_KEY}
+                    )
+                except BaseException:
+                    await conn.invalidate()
+                    raise
 
 
 class SummaryRepository:

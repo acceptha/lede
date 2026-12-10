@@ -5,12 +5,18 @@ fetch_feed: 네트워크 I/O만 (async). parse_feed: 받아온 바이트를 파�
 """
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import feedparser
 import httpx
 from pydantic import BaseModel
+
+from app.text import html_to_text
+
+logger = logging.getLogger("lede.collect.rss")
 
 # RSS 호출 타임아웃(초). RSS 경로는 결정론적 백오프로 재시도 (DESIGN §5).
 # httpx의 timeout은 단계별(연결·읽기 한 번·쓰기)이다 — 읽기와 읽기 사이가 15초를 넘지
@@ -137,8 +143,52 @@ def _extract_published(entry: Any) -> datetime | None:
     return datetime(year, month, day, hour, minute, second, tzinfo=UTC)
 
 
+def _extract_title(entry: Any) -> str:
+    """제목을 플레인 텍스트로. HTML이라고 표시된 제목만 태그·엔티티를 푼다.
+
+    feedparser는 제목의 타입을 title_detail.type으로 알려 준다. 플레인 텍스트 제목은 이미
+    풀려 있다(`M&amp;A` → `M&A`). HTML 타입(CDATA 안의 `M&amp;A`, Atom `type="html"`)은
+    엔티티가 그대로 남아 오는데, 이메일 렌더링이 한 번 더 이스케이프하므로 그대로 저장하면
+    `M&amp;amp;A`로 보인다.
+
+    타입을 보지 않고 전부 html_to_text에 넣으면 안 된다 — 플레인 텍스트 제목
+    `List<String> 가이드`의 `<String>`이 태그로 읽혀 사라진다.
+    """
+    title = str(entry.get("title") or "")
+    detail = entry.get("title_detail") or {}
+    if detail.get("type") in ("text/html", "application/xhtml+xml"):
+        # 블록 태그가 만든 줄바꿈까지 한 줄로 편다 — 제목은 한 줄이다.
+        return " ".join(html_to_text(title).split())
+    return title.strip()
+
+
+def _is_web_link(url: str) -> bool:
+    """http(s) 절대 URL인가 — 스킴이 http/https이고 호스트가 있어야 한다.
+
+    이 URL은 그대로 이메일의 href가 된다. `javascript:alert(1)`은 클릭하면 실행되는
+    링크이고, `/article/abc` 같은 상대 경로는 메일에서 갈 곳이 없다(피드 바이트만 받으므로
+    기준 URL로 풀어 줄 수도 없다). 그런 항목은 저장하지 않는다.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # 닫히지 않은 IPv6 대괄호 등
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
+
+
 def parse_feed(raw: bytes) -> list[RawEntry]:
-    """피드 바이트를 RawEntry 목록으로. link/body가 없는 불완전 항목은 건너뛴다.
+    """피드 바이트를 RawEntry 목록으로. 쓸 수 없는 항목은 건너뛴다(아래 세 가지).
+
+    - 링크가 없거나 http(s) 절대 URL이 아니다 (_is_web_link)
+    - 본문이 없다
+    - 본문에 글자가 없다: 태그를 걷어내면 빈 본문(이미지 태그뿐인 글 등). 수집하면 요약
+      단계가 빈 본문을 LLM에 보내고, 모델은 제목만 보고 요약을 지어낸다(읽기 시간 0분).
+      판정에만 html_to_text를 쓰고 저장하는 body는 원문 그대로다 — content_hash는 원문
+      본문으로 계산하므로(app/collect/service.py) 기존 글의 해시가 바뀌지 않는다.
+
+    건너뛴 항목은 결과에 없으므로 CollectResult.fetched(유효 항목 수)에도 들지 않는다.
+    링크·글자 없는 본문으로 건너뛴 수는 피드당 한 번 로그로 남긴다 — 소스가 통째로
+    이런 항목뿐이면 "수집 성공, 새 글 0건"으로만 보이기 때문이다.
 
     피드가 아닌 문서(200으로 온 차단 페이지 등)는 FeedFetchError로 올린다. 빈 목록으로
     돌려주면 막힌 소스가 "수집 성공, 새 글 0건"으로 집계되어 장애가 보이지 않는다.
@@ -155,18 +205,34 @@ def parse_feed(raw: bytes) -> list[RawEntry]:
     if not parsed.get("version"):
         raise FeedFetchError(f"not a feed document ({len(raw)} bytes)")
     entries: list[RawEntry] = []
+    bad_link = no_text = 0
     for entry in parsed.entries:
-        title = (entry.get("title") or "").strip()
         url = (entry.get("link") or "").strip()
         body = _extract_body(entry).strip()
         if not url or not body:
             continue
+        if not _is_web_link(url):
+            bad_link += 1
+            continue
+        if not html_to_text(body):
+            no_text += 1
+            continue
         entries.append(
             RawEntry(
-                title=title,
+                title=_extract_title(entry),
                 body=body,
                 url=url,
                 published_at=_extract_published(entry),
             )
+        )
+    if bad_link or no_text:
+        logger.warning(
+            "feed_entries_skipped",
+            extra={
+                "event": "feed_entries_skipped",
+                "bad_link": bad_link,
+                "no_text": no_text,
+                "kept": len(entries),
+            },
         )
     return entries

@@ -16,7 +16,7 @@ Arq가 결과를 직렬화해 Redis에 저장하고 로그에도 그대로 실�
 
 잡 구조 (DESIGN §5 "실패 처리"):
 - run_pipeline: 수집 → 요약 → (임베딩). 끝나면 build_and_send_digest를 **별도 잡으로**
-  큐에 넣는다.
+  큐에 넣는다. 단계가 예상치 못한 예외나 기한 초과로 끝나도 넣는다(run_pipeline 주석).
 - build_and_send_digest: 선정 + 발송. 자기 재시도 횟수(job_try)를 따로 가진다.
 발송을 같은 잡 안에서 부르면 발송 실패의 재시도가 수집·요약까지 다시 돌리고(LLM 호출
 최대 SUMMARIZE_BATCH_LIMIT건), 요약이 429로 시도 횟수를 쓴 날엔 발송이 재시도할
@@ -32,8 +32,9 @@ Arq가 결과를 직렬화해 Redis에 저장하고 로그에도 그대로 실�
   유저 한 명분이라 herd가 없다. 재시도하지 않으면 그날 다이제스트가 조용히 사라진다.
 """
 
+import asyncio
 import logging
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import httpx
 from arq import Retry, func
@@ -61,6 +62,14 @@ logger = logging.getLogger("lede.worker")
 # 잡 최대 시도 횟수 (Arq max_tries). 잡마다 따로 센다 — run_pipeline은 요약 429에,
 # build_and_send_digest는 발송 실패·관심사 임베딩 실패에 쓴다.
 MAX_TRIES = 4
+
+# Arq 잡 타임아웃(초). 로컬 LLM(CPU)은 건당 수십 초라 기본 300s로는 부족하다. 한 실행의
+# 요약 건수는 summarize_batch_limit(기본 50)으로 제한된다 — 그 상한과 함께 잡은 값.
+JOB_TIMEOUT_SECONDS = 1800
+# run_pipeline이 수집·요약·임베딩에 쓰는 자체 기한. Arq 타임아웃보다 먼저 끝나게 둔다 —
+# 이유는 run_pipeline 주석("기한"). 차이 60초는 취소된 단계가 정리(세션 롤백)를 마치고
+# 다이제스트 잡을 큐에 넣을 시간이다.
+PIPELINE_DEADLINE_SECONDS = JOB_TIMEOUT_SECONDS - 60
 
 
 def _job_try(ctx: dict) -> int:
@@ -115,6 +124,9 @@ async def summarize_pending(ctx: dict) -> dict:
             max_chars=settings.summarize_max_chars,
             batch_limit=settings.summarize_batch_limit,
             deadletter_max_attempts=settings.deadletter_max_attempts,
+            deadletter_retry_interval=timedelta(hours=settings.deadletter_retry_interval_hours),
+            # 잡이 시작할 때(재시도면 그 재시도가 시작할 때) 한 번 정한다
+            now=datetime.now(UTC),
         )
     if result.rate_limited and _job_try(ctx) < MAX_TRIES:
         raise Retry(defer=full_jitter(_job_try(ctx)))
@@ -160,7 +172,10 @@ async def build_and_send_digest(ctx: dict, digest_date: str | None = None) -> di
                 sender=ctx["email_sender"],
                 user_email=settings.seed_user_email,
                 digest_date=target,
-                now=datetime.now(UTC),
+                # 시각 값이 아니라 함수를 넘긴다 — sent_at은 발송이 끝난 뒤에 잰다
+                clock=lambda: datetime.now(UTC),
+                # 후보 기간의 시작을 digest_date의 0시(스케줄 타임존)에서 계산한다
+                timezone=settings.schedule_timezone,
                 strategy=settings.scoring_strategy,
                 embedding_provider=ctx["embedding_provider"],
                 top_n=settings.digest_top_n,
@@ -203,30 +218,67 @@ async def run_pipeline(ctx: dict, digest_date: str | None = None) -> dict:
     않아 이 잡의 시도 횟수를 쓰지 않는다 — 발송에서 문제였던 두 가지가 모두 해당하지
     않는다. 나누면 잡과 큐 등록 지점만 하나 더 늘어난다.
 
-    요약 단계가 Retry를 올리면 아래 enqueue까지 가지 않는다(예외가 먼저 빠져나간다).
-    마지막 시도의 429는 Retry가 아니라 결과로 돌아오므로, 이미 요약된 글로 다이제스트
-    잡이 걸린다(DESIGN §5).
+    요약 단계가 Retry를 올리면 다이제스트 잡을 걸지 않는다 — 이 잡이 다시 돌 것이고,
+    지금 걸면 요약이 덜 된 채로 그날 다이제스트가 나간다. 마지막 시도의 429는 Retry가
+    아니라 결과로 돌아오므로, 이미 요약된 글로 다이제스트 잡이 걸린다(DESIGN §5).
+
+    단계가 그 밖의 예외로 끝나도 다이제스트 잡은 건다(그리고 원래 예외를 그대로 올린다).
+    Arq는 Retry가 아닌 예외를 재시도하지 않으므로, 여기서 걸지 않으면 그날은 다이제스트가
+    없다 — 요약은 건별 커밋이라 그때까지 끝난 요약은 DB에 있는데도. 다이제스트 잡은 밀린
+    pending 재발송도 맡으므로 새 요약이 0건이어도 걸 이유가 있다.
+
+    기한(PIPELINE_DEADLINE_SECONDS): Arq의 잡 타임아웃은 asyncio.wait_for(task, timeout_s)다
+    (arq/worker.py 599행). 시간이 다 되면 잡 코루틴은 CancelledError를 받는데, 워커 종료
+    (SIGTERM) 때 받는 취소와 구분할 수 없다. 종료 때는 Arq가 잡을 다시 돌리므로
+    (worker.py 625행 "cancelled, will be run again") 다이제스트를 걸면 안 되고, 타임아웃
+    때는 다시 돌리지 않으므로(TimeoutError → 628행 else: 실패 처리) 걸어야 한다. 그래서
+    Arq보다 먼저 끝나는 자체 기한을 둔다 — 그 초과는 TimeoutError(일반 예외)라 위 "그 밖의
+    예외" 경로를 탄다. CancelledError에서는 걸지 않는다(종료·중단으로 본다).
+    남는 한계: 자체 기한 뒤 정리가 60초를 넘겨 Arq 타임아웃까지 걸리거나, 프로세스가
+    강제 종료(SIGKILL·OOM)되면 걸리지 않는다. 그날 요약된 글은 후보 기간 안에 남아
+    다음 실행의 다이제스트에 실린다.
 
     digest_date는 잡 인자라 재시도해도 같은 값이고, 그 값을 그대로 다이제스트 잡에
     넘긴다 — 재시도가 자정을 넘겨도 다이제스트 날짜가 바뀌지 않는다.
     """
     settings = _settings(ctx)
     strategy = settings.scoring_strategy
-    collected = await collect_feeds(ctx)
-    summarized = await summarize_pending(ctx)
-    # 임베딩은 그것을 쓰는 전략일 때만 만든다. jaccard인데도 돌리면 쓰지 않을 벡터를
-    # 매일 계산하고, 기본값인 가짜 provider의 벡터가 DB에 남아 나중에 실제 모델로
-    # 바꿔도 다시 임베딩되지 않는다(NULL만 대상이라).
-    # "쓰는 전략인가"는 전략 모듈이 답한다(uses_embedding) — 여기서 이름을 직접 비교하지 않는다.
-    if uses_embedding(strategy):
-        embedded = await embed_pending(ctx)
-    else:
-        embedded = {"skipped": f"scoring_strategy={strategy}"}
-
     # 날짜 없이 걸린 수동 실행도 여기서 날짜를 확정해 넘긴다. 다이제스트 잡이 재시도
     # 도중 자정을 넘겨도 같은 날짜로 남고, job id도 날짜에서 나오기 때문이다.
+    # 단계보다 먼저 정한다 — 단계가 실패해도 같은 날짜로 다이제스트 잡을 걸어야 한다.
     target = digest_date or today_in(settings.schedule_timezone).isoformat()
+    try:
+        async with asyncio.timeout(PIPELINE_DEADLINE_SECONDS):
+            collected = await collect_feeds(ctx)
+            summarized = await summarize_pending(ctx)
+            # 임베딩은 그것을 쓰는 전략일 때만 만든다. jaccard인데도 돌리면 쓰지 않을 벡터를
+            # 매일 계산하고, 기본값인 가짜 provider의 벡터가 DB에 남아 나중에 실제 모델로
+            # 바꿔도 다시 임베딩되지 않는다(NULL만 대상이라).
+            # "쓰는 전략인가"는 전략 모듈이 답한다(uses_embedding) — 이름을 직접 비교하지 않는다.
+            if uses_embedding(strategy):
+                embedded = await embed_pending(ctx)
+            else:
+                embedded = {"skipped": f"scoring_strategy={strategy}"}
+    except Retry:
+        raise  # 이 잡이 다시 돈다 → 다이제스트는 그때
+    except Exception as exc:
+        # except Exception이라 CancelledError(BaseException)는 여기 오지 않는다 — 의도된 것.
+        await _enqueue_digest_after_failure(ctx, target, exc)
+        raise
+
     job_id = digest_job_id(target)
+    if summarized.get("skipped_concurrent"):
+        # 다른 실행이 지금 요약 중이라 이 실행은 요약을 건너뛰었다. 여기서 다이제스트 잡을
+        # 걸면 그 실행의 요약이 끝나기 전에 오늘 다이제스트가 나가고, 뒤늦게 끝난 요약은
+        # 오늘 메일에서 빠진다. 다이제스트는 요약을 실제로 하고 있는 그 실행이 끝나면서 건다.
+        result = {
+            "collect": collected,
+            "summarize": summarized,
+            "embed": embedded,
+            "digest": {"job_id": job_id, "digest_date": target, "enqueued": False},
+        }
+        logger.info("pipeline_done", extra={"event": "pipeline_done", **result})
+        return result
     job = await ctx["redis"].enqueue_job(DIGEST_JOB.name, target, _job_id=job_id)
     result = {
         "collect": collected,
@@ -238,6 +290,32 @@ async def run_pipeline(ctx: dict, digest_date: str | None = None) -> dict:
     }
     logger.info("pipeline_done", extra={"event": "pipeline_done", **result})
     return result
+
+
+async def _enqueue_digest_after_failure(ctx: dict, target: str, cause: Exception) -> None:
+    """run_pipeline의 단계가 실패했을 때 다이제스트 잡을 건다. 스스로는 예외를 내지 않는다.
+
+    큐 등록까지 실패해도(Redis 장애) 삼키고 로그만 남긴다 — 여기서 새 예외가 나가면
+    호출부가 올리려던 원래 예외(진짜 원인)가 가려진다.
+    """
+    job_id = digest_job_id(target)
+    try:
+        job = await ctx["redis"].enqueue_job(DIGEST_JOB.name, target, _job_id=job_id)
+    except Exception:
+        logger.exception(
+            "pipeline_failed_digest_not_enqueued",
+            extra={"event": "pipeline_failed_digest_not_enqueued", "digest_date": target},
+        )
+        return
+    logger.warning(
+        "pipeline_failed_digest_enqueued",
+        extra={
+            "event": "pipeline_failed_digest_enqueued",
+            "digest_date": target,
+            "enqueued": job is not None,
+            "error": f"{type(cause).__name__}: {cause}",
+        },
+    )
 
 
 async def startup(ctx: dict) -> None:
@@ -287,8 +365,6 @@ class WorkerSettings:
     on_startup = startup
     on_shutdown = shutdown
     max_tries = MAX_TRIES
-    # 로컬 LLM(CPU)은 건당 수십 초라 기본 300s로는 부족하다. 한 실행의 요약 건수는
-    # summarize_batch_limit(기본 50)으로 제한된다 — 그 상한과 함께 잡은 값.
-    job_timeout = 1800
+    job_timeout = JOB_TIMEOUT_SECONDS  # 근거는 상수 정의 쪽 주석
     # Arq는 클래스 속성을 워커 기동 전에 읽는다(ctx가 생기기 전) — 여기만 설정을 직접 읽는다.
     redis_settings = RedisSettings.from_dsn(str(get_settings().redis_url))

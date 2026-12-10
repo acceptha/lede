@@ -9,15 +9,24 @@
 - LLMTransientError  → 글 탓이 아니므로 dead-letter에 쌓지 않는다. 연속으로 나면
                        공급자가 죽은 것으로 보고 남은 글을 다음 실행으로 미룬다.
 - 그 외 LLMError     → dead-letter 기록(attempts++). 임계 횟수에 닿으면 park.
+
+dead-letter의 attempts는 "실행" 단위로 센다. 한 번 실패한 글은 재시도 간격
+(deadletter_retry_interval)이 지나기 전에는 다시 부르지 않는다 — 429로 잡이 몇 초 뒤
+처음부터 다시 돌 때 같은 글이 또 실패해 한 번의 스케줄 실행 안에서 park되는 것을 막는다.
+요약에 성공하면 그 글의 dead-letter 행은 같은 트랜잭션에서 지운다.
+
+실행은 한 번에 하나다(summarize_run_lock). 겹쳐 들어온 실행은 아무것도 하지 않고
+skipped_concurrent=True로 돌아간다 — 같은 글로 LLM을 두 번 부르지 않기 위함.
 """
 
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deadletter.repository import SqlDeadLetterRepository
 from app.llm.provider import LLMError, LLMProvider, LLMRateLimitError, LLMTransientError
-from app.summarize.repository import SummaryRepository
+from app.summarize.repository import SummaryRepository, summarize_run_lock
 from app.summarize.service import summarize_content
 
 JOB_TYPE = "summarize"
@@ -34,6 +43,8 @@ class SummarizeResult:
     failed: int = 0  # dead-letter에 기록된 건수
     deferred: int = 0  # 일시 장애·중단으로 다음 실행에 미뤄진 건수
     rate_limited: bool = False
+    # 다른 요약 실행이 진행 중이라 이번 실행은 아무것도 하지 않았다
+    skipped_concurrent: bool = False
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -45,22 +56,59 @@ async def summarize_pending_contents(
     *,
     chars_per_min: int,
     deadletter_max_attempts: int,
+    deadletter_retry_interval: timedelta,
+    now: datetime,
     max_chars: int | None = None,
     batch_limit: int | None = None,
 ) -> SummarizeResult:
-    """chars_per_min·deadletter_max_attempts에는 기본값을 두지 않는다 — 값의 출처는
-    설정(app/config.py) 하나다. max_chars·batch_limit의 None은 설정값의 복사본이 아니라
+    """chars_per_min·deadletter_*에는 기본값을 두지 않는다 — 값의 출처는 설정
+    (app/config.py) 하나다. max_chars·batch_limit의 None은 설정값의 복사본이 아니라
     "제한 없음"이라는 뜻이라 남겨 둔다.
+
+    now(aware datetime)는 이 실행의 기준 시각이다. dead-letter의 마지막 실패 시각으로
+    적히고, 재시도 간격도 이 값으로 잰다. 잡이 시작할 때 한 번 정해 넘긴다 — 배치가
+    30분 걸려도 그 실행에서 실패한 글은 모두 같은 시각을 갖고, 간격은 "실행 시작부터
+    다음 실행 시작까지"로 재어진다.
     """
+    async with summarize_run_lock(session) as acquired:
+        if not acquired:
+            return SummarizeResult(skipped_concurrent=True)
+        return await _summarize_batch(
+            session,
+            provider,
+            chars_per_min=chars_per_min,
+            deadletter_max_attempts=deadletter_max_attempts,
+            deadletter_retry_interval=deadletter_retry_interval,
+            now=now,
+            max_chars=max_chars,
+            batch_limit=batch_limit,
+        )
+
+
+async def _summarize_batch(
+    session: AsyncSession,
+    provider: LLMProvider,
+    *,
+    chars_per_min: int,
+    deadletter_max_attempts: int,
+    deadletter_retry_interval: timedelta,
+    now: datetime,
+    max_chars: int | None,
+    batch_limit: int | None,
+) -> SummarizeResult:
+    """락을 잡은 실행의 본체. 락 밖에서 부르지 않는다."""
     repo = SummaryRepository(session)
     dead_letters = SqlDeadLetterRepository(session)
     result = SummarizeResult()
 
-    # N회 이상 실패한 콘텐츠는 제외(park) → 무한 재시도 방지
-    parked = await dead_letters.parked_content_ids(
-        job_type=JOB_TYPE, max_attempts=deadletter_max_attempts
+    # 제외: (1) N회 이상 실패해 park된 글 → 무한 재시도 방지,
+    # (2) 재시도 간격이 안 지난 글 → 잡 재시도(429)가 attempts를 태우지 않게
+    excluded = await dead_letters.excluded_content_ids(
+        job_type=JOB_TYPE,
+        max_attempts=deadletter_max_attempts,
+        failed_after=now - deadletter_retry_interval,
     )
-    pending = await repo.select_pending_contents(exclude_ids=parked, limit=batch_limit)
+    pending = await repo.select_pending_contents(exclude_ids=excluded, limit=batch_limit)
     await session.commit()  # 읽기 트랜잭션을 닫는다 — LLM 대기 동안 열어두지 않음
 
     consecutive_transient = 0
@@ -86,7 +134,9 @@ async def summarize_pending_contents(
             result.deferred += 1
             continue
         except LLMError as exc:
-            await dead_letters.record(job_type=JOB_TYPE, content_id=content.id, error=str(exc))
+            await dead_letters.record(
+                job_type=JOB_TYPE, content_id=content.id, error=str(exc), now=now
+            )
             await session.commit()
             result.failed += 1
             consecutive_transient = 0
@@ -98,6 +148,9 @@ async def summarize_pending_contents(
             keywords=data.keywords,
             reading_time=data.reading_time,
         )
+        # 전에 실패했던 글이면 dead-letter 행을 같은 트랜잭션에서 지운다. 따로 커밋하면
+        # 그 사이에 죽었을 때 "요약은 있는데 실패 기록도 남은" 상태가 된다.
+        await dead_letters.clear(job_type=JOB_TYPE, content_id=content.id)
         await session.commit()  # 건별 커밋 — 이후에 무슨 일이 나도 이 요약은 남는다
         consecutive_transient = 0
         if inserted:

@@ -11,7 +11,7 @@ import pytest
 
 from app import worker
 from app.config import Settings
-from app.scheduler import PIPELINE_JOB_NAME, enqueue_daily_pipeline
+from app.scheduler import PIPELINE_JOB_NAME, enqueue_daily_pipeline, pipeline_job_id
 
 # 경계 시각: UTC로는 12월 9일 밤, 서울(UTC+9)로는 이미 12월 10일 아침 08:30.
 # 스케줄(KST 08:00)이 실제로 도는 시간대라 "하루 밀림" 버그가 드러나는 지점이다.
@@ -51,8 +51,29 @@ async def test_digest_date_is_fixed_in_schedule_timezone(timezone, expected):
 
     returned = await enqueue_daily_pipeline(queue, _settings(timezone), now=NOW)
 
-    assert queue.calls == [(PIPELINE_JOB_NAME, (expected,), {})]
+    # job id도 같은 날짜에서 나온다 — 스케줄 타임존 기준 날짜가 그대로 실린다
+    assert queue.calls == [(PIPELINE_JOB_NAME, (expected,), {"_job_id": f"pipeline:{expected}"})]
     assert returned == expected
+
+
+def test_pipeline_job_id_is_derived_from_date_only():
+    """같은 날짜는 같은 id, 다른 날짜는 다른 id — Arq가 같은 날의 두 번째 enqueue를 거절한다.
+
+    다이제스트 잡의 id(digest:<날짜>)와 겹치면 안 된다: Arq의 id는 잡 종류와 무관하게
+    하나의 공간이라, 겹치면 run_pipeline이 도는 동안 다이제스트 잡이 걸리지 않는다.
+    """
+    assert pipeline_job_id("2026-12-10") == pipeline_job_id("2026-12-10") == "pipeline:2026-12-10"
+    assert pipeline_job_id("2026-12-11") != pipeline_job_id("2026-12-10")
+    assert pipeline_job_id("2026-12-10") != worker.digest_job_id("2026-12-10")
+
+
+async def test_same_day_enqueued_twice_uses_the_same_job_id():
+    # 스케줄러가 둘 떠서 같은 날 두 번 걸어도 id가 같다 → 두 번째는 Arq가 거절한다(None)
+    queue = FakeQueue()
+    settings = _settings("Asia/Seoul")
+    await enqueue_daily_pipeline(queue, settings, now=NOW)
+    await enqueue_daily_pipeline(queue, settings, now=NOW.replace(minute=59))
+    assert [kwargs["_job_id"] for _, _, kwargs in queue.calls] == ["pipeline:2026-12-10"] * 2
 
 
 async def test_enqueued_job_matches_worker_signature():
@@ -64,6 +85,9 @@ async def test_enqueued_job_matches_worker_signature():
     queue = FakeQueue()
     await enqueue_daily_pipeline(queue, _settings("Asia/Seoul"), now=NOW)
     name, args, kwargs = queue.calls[0]
+    # 밑줄로 시작하는 키워드(_job_id 등)는 Arq의 enqueue 옵션이다 — 잡 함수로 넘어가지 않는다
+    assert set(kwargs) == {"_job_id"}
+    kwargs = {}
 
     # 이름: 워커 함수의 실제 이름이고, 워커에 등록돼 있어야 한다
     assert name == worker.run_pipeline.__name__
@@ -94,6 +118,7 @@ async def test_now_defaults_to_real_clock():
     # 운영 경로(now 생략)도 인자 하나짜리 ISO 날짜를 넣는다. 값은 실제 시각이라 형식만 본다.
     queue = FakeQueue()
     returned = await enqueue_daily_pipeline(queue, _settings("Asia/Seoul"))
-    ((_, args, _),) = queue.calls
+    ((_, args, kwargs),) = queue.calls
     assert args == (returned,)
+    assert kwargs == {"_job_id": pipeline_job_id(returned)}
     date.fromisoformat(returned)

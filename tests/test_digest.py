@@ -1,7 +1,8 @@
 """다이제스트 렌더 + 이메일 sender 단위 테스트 — 실발송 0회 (Fake 주입)."""
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta, timezone
 
+from app.digest.pipeline import candidate_window_start
 from app.digest.service import DigestItemView, render_email
 from app.email.senders.fake import FakeEmailSender
 
@@ -50,3 +51,13 @@ async def test_fake_email_sender_records_without_sending():
     assert len(sender.sent) == 1
     assert sender.sent[0].to == "a@b.com"
     assert sender.sent[0].subject == "s"
+
+
+def test_candidate_window_starts_at_midnight_of_schedule_timezone_n_days_before_digest_date():
+    # 시작 시각은 실행 시각이 아니라 digest_date에서 나온다 — 같은 날짜면 언제 돌려도 같다.
+    # 0시는 스케줄 타임존의 0시다(UTC 0시가 아님): KST 12/3 00:00 = UTC 12/2 15:00.
+    start = candidate_window_start(
+        digest_date=date(2026, 12, 10), candidate_days=7, timezone="Asia/Seoul"
+    )
+    assert start == datetime(2026, 12, 3, 0, 0, tzinfo=timezone(timedelta(hours=9)))
+    assert start == datetime(2026, 12, 2, 15, 0, tzinfo=UTC)

@@ -100,7 +100,12 @@ async def test_scoring_selection_and_sent_status_persisted(db_session, verify_se
     # 쓴 세션으로 다시 읽으면 identity map의 객체를 돌려받을 뿐이라, 다른 커넥션에서
     # get_by_date를 불러 "DB에 sent로 남았는가"를 본다.
     sent_at = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-    await repo.mark_sent(digest_id=digest.id, sent_at=sent_at)
+    assert await repo.mark_sent(digest_id=digest.id, sent_at=sent_at) is True
+    await db_session.commit()
+    # 전이는 pending → sent 한 방향, 한 번뿐이다. 이미 sent인 행에는 적용되지 않고(False),
+    # 처음 보낸 시각이 나중 값으로 덮이지 않는다.
+    later = sent_at + timedelta(hours=1)
+    assert await repo.mark_sent(digest_id=digest.id, sent_at=later) is False
     await db_session.commit()
     again = await DigestRepository(verify_session).get_by_date(
         user_id=uid, digest_date=date(2026, 1, 1)

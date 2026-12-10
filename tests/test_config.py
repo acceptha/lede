@@ -205,3 +205,32 @@ def test_non_integer_is_rejected(field):
     for bad in ("8.5", "eight"):
         with pytest.raises(ValidationError):
             _settings(**{field: bad})
+
+
+# --- dead-letter 재시도 간격 ---------------------------------------------------
+
+
+def test_deadletter_retry_interval_default_sits_between_retry_window_and_schedule(monkeypatch):
+    """기본값의 근거를 고정한다: 잡 재시도 구간보다 길고, 스케줄 간격(24시간)보다 짧다.
+
+    아래쪽을 넘지 못하면 429 재시도가 방금 실패한 글을 다시 집어 attempts를 태우고,
+    위쪽을 넘으면 다음 날 실행이 그 글을 건너뛴다.
+    """
+    from app import worker
+
+    monkeypatch.delenv("DEADLETTER_RETRY_INTERVAL_HOURS", raising=False)
+    hours = _settings().deadletter_retry_interval_hours
+    worst_run_hours = worker.MAX_TRIES * worker.WorkerSettings.job_timeout / 3600
+    assert worst_run_hours < hours < 24
+
+
+@pytest.mark.parametrize("value", [0, 0.5, 12, 48])
+def test_deadletter_retry_interval_accepts_zero_and_fractions(value):
+    # 0은 "간격 없음"이라는 뜻이 있는 값이다. 분 단위로 줄이려면 소수로 준다.
+    assert _settings(deadletter_retry_interval_hours=value).deadletter_retry_interval_hours == value
+
+
+def test_deadletter_retry_interval_rejects_negative():
+    with pytest.raises(ValidationError) as exc:
+        _settings(deadletter_retry_interval_hours=-1)
+    assert exc.value.errors()[0]["loc"] == ("deadletter_retry_interval_hours",)

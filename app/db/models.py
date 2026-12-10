@@ -16,6 +16,7 @@ from datetime import date, datetime
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
@@ -127,13 +128,20 @@ class UserEvent(Base):
 
 class Digest(Base):
     __tablename__ = "digests"
-    # 발송 idempotency의 실체 (DESIGN §5)
-    __table_args__ = (UniqueConstraint("user_id", "digest_date", name="uq_user_digest_date"),)
+    __table_args__ = (
+        # 발송 idempotency의 실체 (DESIGN §5)
+        UniqueConstraint("user_id", "digest_date", name="uq_user_digest_date"),
+        # 상태는 pending → sent 둘뿐이다 (DESIGN §5 "다이제스트 상태와 직렬화"). 코드는
+        # status = 'pending' / 'sent' 비교로 발송 여부를 정하므로, 오타나 수동 UPDATE로 다른
+        # 값이 들어가면 그 다이제스트는 어느 쪽에도 걸리지 않고 조용히 방치된다.
+        CheckConstraint("status IN ('pending', 'sent')", name="ck_digests_status"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     digest_date: Mapped[date] = mapped_column(Date)
-    status: Mapped[str] = mapped_column(String(20), default="pending")
+    # server_default: ORM을 거치지 않는 INSERT(수동 SQL)도 pending으로 시작한다
+    status: Mapped[str] = mapped_column(String(20), default="pending", server_default="pending")
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     user: Mapped[User] = relationship(back_populates="digests")

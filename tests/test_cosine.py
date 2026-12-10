@@ -37,6 +37,25 @@ def test_mean_vector_empty():
     assert mean_vector([]) == []
 
 
+@pytest.mark.parametrize(
+    "vectors",
+    [
+        [[1.0, 0.0], [1.0]],  # 뒤가 짧다 — 예전에는 IndexError
+        [[1.0], [1.0, 0.0]],  # 뒤가 길다 — 예전에는 뒤 성분이 말없이 버려졌다
+        [[1.0, 0.0], []],
+    ],
+)
+def test_mean_vector_rejects_ragged_vectors(vectors):
+    with pytest.raises(ValueError, match="차원 불일치"):
+        mean_vector(vectors)
+
+
+def test_rank_rejects_query_of_another_dimension():
+    # 길이가 다른 벡터끼리는 IndexError나 잘린 내적이 아니라 이름 있는 오류로 끊는다
+    with pytest.raises(ValueError, match="차원 불일치"):
+        rank_by_cosine([1.0, 0.0, 0.0], [EmbeddedCandidate(1, [1.0, 0.0], None)], top_n=1)
+
+
 def test_rank_orders_by_similarity_desc_and_top_n():
     query = [1.0, 0.0]
     candidates = [
