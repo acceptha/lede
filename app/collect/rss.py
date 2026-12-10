@@ -22,7 +22,7 @@ USER_AGENT = (
 
 
 class FeedFetchError(Exception):
-    """피드를 가져오지 못함(연결 실패·타임아웃·4xx/5xx).
+    """피드를 가져오지 못함(연결 실패·타임아웃·4xx/5xx, 또는 받은 문서가 피드가 아님).
 
     수집 로직이 httpx 예외 타입을 직접 알지 않도록 여기서 한 번 감싼다.
     """
@@ -40,7 +40,9 @@ class RawEntry(BaseModel):
 async def fetch_feed(url: str, client: httpx.AsyncClient) -> bytes:
     """피드 원본 바이트를 가져온다. 실패는 FeedFetchError → 호출부에서 재시도 판단."""
     try:
-        resp = await client.get(url)
+        # UA를 요청마다 직접 싣는다 — 클라이언트를 만드는 쪽이 헤더를 빠뜨려도
+        # 비표준 UA를 막는 소스(토스)가 조용히 403으로 떨어지지 않게.
+        resp = await client.get(url, headers={"User-Agent": USER_AGENT})
         resp.raise_for_status()
     except httpx.HTTPError as exc:
         raise FeedFetchError(f"{url}: {exc!r}") from exc
@@ -65,8 +67,17 @@ def _extract_published(entry: Any) -> datetime | None:
 
 
 def parse_feed(raw: bytes) -> list[RawEntry]:
-    """피드 바이트를 RawEntry 목록으로. link/body가 없는 불완전 항목은 건너뛴다."""
+    """피드 바이트를 RawEntry 목록으로. link/body가 없는 불완전 항목은 건너뛴다.
+
+    피드가 아닌 문서(200으로 온 차단 페이지 등)는 FeedFetchError로 올린다. 빈 목록으로
+    돌려주면 막힌 소스가 "수집 성공, 새 글 0건"으로 집계되어 장애가 보이지 않는다.
+    글이 0건인 진짜 피드는 그대로 빈 목록이다.
+    """
     parsed = feedparser.parse(raw)
+    # feedparser는 RSS/Atom으로 인식한 문서에만 version을 채운다. bozo는 기준으로 쓰지
+    # 않는다 — HTML 페이지는 bozo 없이 통과하고, 반대로 조금 깨진 진짜 피드엔 켜진다.
+    if not parsed.get("version"):
+        raise FeedFetchError(f"not a feed document ({len(raw)} bytes)")
     entries: list[RawEntry] = []
     for entry in parsed.entries:
         title = (entry.get("title") or "").strip()
