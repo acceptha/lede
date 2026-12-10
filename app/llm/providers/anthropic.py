@@ -1,6 +1,6 @@
-"""Anthropic(Claude) provider — 실제 SDK는 이 파일에서만 import (절대규칙 1).
+"""Anthropic(Claude) provider — 실제 SDK는 이 파일에서만 import (DESIGN §3-5).
 
-- async SDK(AsyncAnthropic)로 통일 (규칙4)
+- async SDK(AsyncAnthropic)로 통일 (DESIGN §2)
 - 강제 tool use로 구조화 출력(summary_lines/keywords) → block.input(dict) 검증
 - thinking 미사용(요약은 단순 작업 → 비용↓; Haiku는 effort/adaptive 미지원)
 - max_retries=0 → 429를 LLMRateLimitError로 띄워 워커가 full jitter로 재시도 (DESIGN §5)
@@ -13,7 +13,7 @@ from typing import Any
 import anthropic
 from anthropic import AsyncAnthropic
 
-from app.llm.provider import LLMError, LLMRateLimitError
+from app.llm.provider import LLMError, LLMRateLimitError, LLMTransientError
 from app.llm.schema import LLMSummary
 
 logger = logging.getLogger("lede.llm.anthropic")
@@ -57,9 +57,18 @@ _SYSTEM = (
 
 
 def _to_llm_error(exc: Exception) -> LLMError:
-    """SDK 예외 → 파이프라인 예외. 429만 재시도 대상(LLMRateLimitError)."""
+    """SDK 예외 → 파이프라인 예외 (분류 기준은 app/llm/provider.py).
+
+    429 → LLMRateLimitError, 연결 실패·타임아웃·5xx → LLMTransientError,
+    그 외(400 등 요청 자체의 문제) → LLMError.
+    """
     if isinstance(exc, anthropic.RateLimitError):
         return LLMRateLimitError(str(exc))
+    # APITimeoutError는 APIConnectionError의 하위 클래스라 함께 잡힌다
+    if isinstance(exc, anthropic.APIConnectionError):
+        return LLMTransientError(f"{type(exc).__name__}: {exc}")
+    if isinstance(exc, anthropic.APIStatusError) and exc.status_code >= 500:
+        return LLMTransientError(f"{type(exc).__name__}: {exc}")
     return LLMError(f"{type(exc).__name__}: {exc}")
 
 
@@ -99,6 +108,10 @@ class AnthropicProvider:
             return LLMSummary.model_validate(block.input)
         except Exception as exc:
             raise LLMError(f"invalid structured output: {exc}") from exc
+
+    async def aclose(self) -> None:
+        """워커 종료 시 SDK의 HTTP 커넥션을 닫는다."""
+        await self._client.close()
 
     def _log_usage(self, usage: Any) -> None:
         cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0

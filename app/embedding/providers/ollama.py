@@ -1,4 +1,4 @@
-"""Ollama(로컬) 임베딩 provider — httpx로 /api/embed 호출 (절대규칙 1·4). 비용 $0.
+"""Ollama(로컬) 임베딩 provider — httpx로 /api/embed 호출 (DESIGN §3-5). 비용 $0.
 
 기본 모델 bge-m3(다국어, 한국어 포함). SDK 없이 REST 배치 호출.
 """
@@ -29,17 +29,20 @@ class OllamaEmbeddingProvider:
         model: str = "bge-m3",
         timeout: float = 60.0,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
         self._model = model
-        self._timeout = timeout
+        # 클라이언트는 한 번 만들어 재사용한다(커넥션 재사용).
+        self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout)
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         payload = {"model": self._model, "input": texts}
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(f"{self._base_url}/api/embed", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
+            resp = await self._client.post("/api/embed", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
         except httpx.HTTPError as exc:
             raise EmbeddingError(f"ollama embed request failed: {exc!r}") from exc
         return _parse_embeddings(data, len(texts))
+
+    async def aclose(self) -> None:
+        """워커 종료 시 HTTP 커넥션을 닫는다."""
+        await self._client.aclose()
