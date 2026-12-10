@@ -12,10 +12,15 @@ from apscheduler.triggers.cron import CronTrigger
 from arq import create_pool
 from arq.connections import RedisSettings
 
+from app.clock import today_in
 from app.config import get_settings
 from app.logging_config import setup_logging
 
 logger = logging.getLogger("lede.scheduler")
+
+# 예정 시각을 놓쳤을 때(이벤트 루프 지연 등) 이 시간(초) 안이면 늦게라도 실행한다.
+# APScheduler 기본값은 1초라, 조금만 늦어도 그날 실행이 조용히 건너뛰어진다.
+MISFIRE_GRACE_SECONDS = 3600
 
 
 async def main() -> None:
@@ -24,8 +29,15 @@ async def main() -> None:
     redis = await create_pool(RedisSettings.from_dsn(str(settings.redis_url)))
 
     async def trigger() -> None:
-        job = await redis.enqueue_job("run_pipeline")
-        logger.info("run_pipeline enqueued (job_id=%s)", job.job_id if job else None)
+        # 다이제스트 날짜는 enqueue 시점에 스케줄 타임존 기준으로 확정해 잡 인자로 넘긴다.
+        # 워커가 실행 시점에 날짜를 구하면 컨테이너 시계(UTC)와 재시도 시각에 흔들린다.
+        digest_date = today_in(settings.schedule_timezone).isoformat()
+        job = await redis.enqueue_job("run_pipeline", digest_date)
+        logger.info(
+            "run_pipeline enqueued (job_id=%s, digest_date=%s)",
+            job.job_id if job else None,
+            digest_date,
+        )
 
     scheduler = AsyncIOScheduler(timezone=settings.schedule_timezone)
     scheduler.add_job(
@@ -36,6 +48,8 @@ async def main() -> None:
             timezone=settings.schedule_timezone,
         ),
         id="daily_pipeline",
+        misfire_grace_time=MISFIRE_GRACE_SECONDS,
+        coalesce=True,
     )
     scheduler.start()
     logger.info(

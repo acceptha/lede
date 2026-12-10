@@ -1,6 +1,6 @@
 """실 DB 통합 테스트 — 점수 선정·다이제스트 idempotency + dead-letter park."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -49,7 +49,8 @@ async def test_scoring_selection_and_send_idempotency(db_session):
 
     repo = DigestRepository(db_session)
     interests = await repo.get_interest_keywords(user_id=uid)
-    candidates = await repo.select_scoring_candidates()
+    since = datetime.now(UTC) - timedelta(days=7)
+    candidates = await repo.select_scoring_candidates(since=since)
     selections = score_and_select(candidates=candidates, interests=interests, top_n=5)
 
     ids = [s.content_id for s in selections]

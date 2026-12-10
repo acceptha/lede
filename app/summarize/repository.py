@@ -1,4 +1,4 @@
-"""요약 저장/조회 — 캐싱(재요약 0회)과 idempotency를 DB에 위임 (절대규칙 2).
+"""요약 저장/조회 — 캐싱(재요약 0회)과 idempotency를 DB에 위임 (DESIGN §5).
 
 select_pending_contents: 아직 요약 없는 콘텐츠만 → 이미 요약된 글은 다시 안 부른다(캐싱).
 add_if_absent: ON CONFLICT(content_id) DO NOTHING → 재실행해도 중복 요약 0건.
@@ -16,16 +16,20 @@ class SummaryRepository:
         self._session = session
 
     async def select_pending_contents(
-        self, *, exclude_ids: set[int] | None = None
+        self, *, exclude_ids: set[int] | None = None, limit: int | None = None
     ) -> list[Content]:
+        """요약 없는 콘텐츠를 오래된 것부터. limit으로 한 번에 읽는 양을 제한한다."""
         stmt = (
             select(Content)
             .outerjoin(Summary, Summary.content_id == Content.id)
             .where(Summary.id.is_(None))
+            .order_by(Content.id)
         )
         if exclude_ids:
             # dead-letter로 park된 콘텐츠는 재시도에서 제외
             stmt = stmt.where(Content.id.not_in(exclude_ids))
+        if limit is not None:
+            stmt = stmt.limit(limit)
         return list((await self._session.execute(stmt)).scalars().all())
 
     async def add_if_absent(
