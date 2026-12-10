@@ -11,6 +11,7 @@ from app.config import Settings, get_settings
 from app.db.session import get_session
 from app.interests.repository import SeedUserMissingError
 from app.interests.router import get_interest_repo
+from app.interests.schema import MAX_KEYWORDS_PER_REQUEST
 from app.main import app
 
 
@@ -151,6 +152,82 @@ def test_remove_blank_keyword_is_noop_200(client):
     resp = client.delete("/interests/%20")
     assert resp.status_code == 200
     assert resp.json()["keywords"] == ["rust"]
+
+
+# --- `/`가 든 키워드 삭제 --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("registered", "stored", "delete_path"),
+    [
+        ("CI/CD", "ci/cd", "/interests/ci/cd"),
+        ("CI/CD", "ci/cd", "/interests/ci%2Fcd"),  # 인코딩해서 보내도 같은 라우트에 닿는다
+        ("CI/CD", "ci/cd", "/interests/CI/CD"),  # 경로 인자에도 정규화가 걸린다
+        ("tcp/ip", "tcp/ip", "/interests/tcp/ip"),
+        ("tcp/ip", "tcp/ip", "/interests/TCP%2FIP"),
+        ("a/b/c", "a/b/c", "/interests/a/b/c"),  # 슬래시가 여러 개여도
+    ],
+)
+def test_keyword_with_slash_can_be_removed(client, registered, stored, delete_path):
+    # 예전에는 등록은 되는데(`ci/cd` 저장) DELETE가 라우트에 닿지 못해 404였다
+    created = client.post("/interests", json={"keywords": [registered, "rust"]})
+    assert created.json()["keywords"] == sorted([stored, "rust"])
+    resp = client.delete(delete_path)
+    assert resp.status_code == 200
+    assert resp.json()["keywords"] == ["rust"]
+
+
+def test_remove_reaches_rows_stored_under_older_rules(client):
+    # 정규화 규칙이 바뀌기 전에 저장된 행(전각, 별칭 추가 전의 raw 형태)은 canonical과 다르다.
+    # 목록에 보이는 그 표기로 DELETE하면 지워져야 한다 — 아니면 API로는 지울 길이 없다.
+    repo = app.dependency_overrides[get_interest_repo]()
+    repo._kw.update(["ｄｏｃｋｅｒ", "aws 람다", "rust"])  # API를 거치지 않고 옛 형태를 직접 심는다
+    assert client.delete("/interests/ｄｏｃｋｅｒ").json()["keywords"] == ["aws 람다", "rust"]
+    assert client.delete("/interests/aws 람다").json()["keywords"] == ["rust"]
+
+
+# --- 유니코드 형태 (app/keywords.py와 같은 함수) -----------------------------------
+
+
+def test_register_folds_unicode_forms(client):
+    nfd = "".join(chr(c) for c in (0x1100, 0x1173, 0x11B7, 0x1105, 0x1175))  # "금리"의 NFD
+    resp = client.post("/interests", json={"keywords": ["Ｄｏｃｋｅｒ", nfd, "\u200bPython"]})
+    assert resp.status_code == 200
+    assert resp.json()["keywords"] == ["docker", "python", "금리"]
+
+
+@pytest.mark.parametrize("invisible", ["\u200b", "\ufeff", "\u200b\u200c\u200d"])
+def test_zero_width_only_keyword_rejected(client, session, invisible):
+    # 예전에는 200으로 보이지 않는 관심사가 등록됐다
+    resp = client.post("/interests", json={"keywords": [invisible]})
+    assert resp.status_code == 422
+    assert session.commits == 0
+
+
+def test_keyword_too_long_after_normalization_rejected(client, session):
+    # `㈜` 한 글자는 NFKC로 `(주)` 세 글자가 된다 — 입력은 100자 이내여도 저장 형태는 넘는다.
+    # 컬럼(String(100))에 닿기 전에 422로 막아야 500이 되지 않는다.
+    resp = client.post("/interests", json={"keywords": ["㈜" * 40]})
+    assert resp.status_code == 422
+    assert session.commits == 0
+
+
+# --- 요청당 키워드 수 상한 --------------------------------------------------------
+
+
+def test_fifty_keywords_are_accepted(client):
+    keywords = [f"k{i}" for i in range(MAX_KEYWORDS_PER_REQUEST)]
+    resp = client.post("/interests", json={"keywords": keywords})
+    assert resp.status_code == 200
+    assert len(resp.json()["keywords"]) == MAX_KEYWORDS_PER_REQUEST == 50
+
+
+@pytest.mark.parametrize("count", [51, 5000])
+def test_too_many_keywords_rejected(client, session, count):
+    resp = client.post("/interests", json={"keywords": [f"k{i}" for i in range(count)]})
+    assert resp.status_code == 422
+    assert resp.json()["detail"][0]["loc"] == ["body", "keywords"]
+    assert session.commits == 0
 
 
 # --- commit 소유: repo가 아니라 router ---------------------------------------------
