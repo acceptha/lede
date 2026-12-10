@@ -21,7 +21,7 @@ async def test_normalizes_keywords_and_joins_summary_lines():
 
 
 async def test_html_stripped_before_provider_for_token_saving():
-    provider = FakeProvider(LLMSummary(summary_lines=["x"], keywords=[]))
+    provider = FakeProvider(LLMSummary(summary_lines=["x"], keywords=["k"]))
     await summarize_content(
         title="t",
         body="<div>안녕 <b>세계</b><script>alert(1)</script></div>",
@@ -34,7 +34,7 @@ async def test_html_stripped_before_provider_for_token_saving():
 
 
 async def test_max_chars_truncates_llm_input_but_not_reading_time():
-    provider = FakeProvider(LLMSummary(summary_lines=["x"], keywords=[]))
+    provider = FakeProvider(LLMSummary(summary_lines=["x"], keywords=["k"]))
     data = await summarize_content(
         title="t", body="가" * 1000, provider=provider, chars_per_min=500, max_chars=300
     )

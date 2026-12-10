@@ -41,7 +41,8 @@ _CONNECT_TIMEOUT = 5.0
 
 _SYSTEM = (
     "너는 한국어 뉴스레터 큐레이터다. 주어진 본문을 한국어 3줄로 요약하고 핵심 키워드를 뽑아라. "
-    "summary_lines에는 3개의 문장을, keywords에는 영문 소문자 canonical 형태의 키워드를 담는다. "
+    "summary_lines에는 3개의 문장을 한 항목에 한 문장씩, "
+    "keywords에는 영문 소문자 canonical 형태의 키워드 3~5개를 담는다. "
     "읽기 시간은 계산하지 않는다."
 )
 

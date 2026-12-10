@@ -131,7 +131,7 @@ async def test_summarize_returns_validated_tool_input():
 
 
 async def test_summarize_forces_the_summary_tool():
-    client = _FakeClient(_message(_tool_use({"summary_lines": ["가"], "keywords": []})))
+    client = _FakeClient(_message(_tool_use({"summary_lines": ["가"], "keywords": ["docker"]})))
     await AnthropicProvider(model="some-model", client=client).summarize(title="도커", body="본문")
 
     sent = client.messages.calls[0]
@@ -157,9 +157,14 @@ async def test_summarize_with_empty_content_is_permanent_error():
     "tool_input",
     [
         {"keywords": ["docker"]},  # 필수 필드 누락
-        {"summary_lines": "한 줄 문자열", "keywords": []},  # 타입 불일치
-        {"summary_lines": [], "keywords": []},  # 빈 요약 — 저장되면 영원히 빈 채로 캐싱된다
-        {"summary_lines": ["  ", ""], "keywords": []},  # 공백뿐인 줄
+        {"summary_lines": "한 줄 문자열", "keywords": ["docker"]},  # 타입 불일치
+        # 빈 요약 — 저장되면 영원히 빈 채로 캐싱된다
+        {"summary_lines": [], "keywords": ["docker"]},
+        {"summary_lines": ["  ", ""], "keywords": ["docker"]},  # 공백뿐인 줄
+        # 키워드 0개 — Jaccard가 항상 0이라 어떤 관심사에도 뽑히지 않는 요약이 캐싱된다
+        {"summary_lines": ["가"], "keywords": []},
+        {"summary_lines": ["가"], "keywords": ["", " ", "\u200b"]},
+        {"summary_lines": ["가"]},
         "not a dict",
         None,
     ],

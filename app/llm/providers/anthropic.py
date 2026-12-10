@@ -45,13 +45,15 @@ _TOOL: ToolParam = {
             "summary_lines": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "한국어 3줄 요약 (각 줄 한 문장)",
+                "description": (
+                    "한국어 3줄 요약 (각 줄 한 문장, 줄 안에 줄바꿈 없이). 3줄을 넘기지 않는다"
+                ),
             },
             "keywords": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "핵심 키워드. 영문 소문자 canonical 형태 "
+                    "핵심 키워드 3~5개. 영문 소문자 canonical 형태 "
                     "(예: 도커→docker, AWS Lambda→aws lambda)"
                 ),
             },
@@ -63,7 +65,8 @@ _TOOL: ToolParam = {
 
 _SYSTEM = (
     "너는 한국어 뉴스레터 큐레이터다. 주어진 본문을 한국어 3줄로 요약하고 핵심 키워드를 뽑아라. "
-    "키워드는 영문 소문자 canonical 형태로 통일한다. 읽기 시간은 계산하지 않는다. "
+    "요약은 한 줄에 한 문장씩 쓴다. "
+    "키워드는 3~5개, 영문 소문자 canonical 형태로 통일한다. 읽기 시간은 계산하지 않는다. "
     "반드시 emit_summary 도구로만 답하라."
 )
 

@@ -1,19 +1,30 @@
-"""LLM 출력 스키마 단위 테스트 — 빈 요약이 저장(영구 캐시)되기 전에 막는지.
+"""LLM 출력 스키마 단위 테스트 — 쓸 수 없는 요약이 저장(영구 캐시)되기 전에 막는지.
 
-스키마가 "실제로 강제하는 것"과 "강제하지 않는 것"을 둘 다 적는다. 강제하지 않는 쪽은
-의도인지 구멍인지와 별개로 현재 동작을 고정해, 바뀔 때 눈에 띄게 한다.
+스키마는 "고쳐서 받는 것"과 "거부하는 것"을 나눈다(app/llm/schema.py 모듈 docstring).
+거부는 영구 오류가 되어 dead-letter에 쌓이고 temperature 0에서는 재시도해도 같은 출력이라
+park로 끝나므로, 뜻이 온전한 출력은 거부하지 않고 고치는지를 함께 확인한다.
 """
 
 import pytest
 from pydantic import ValidationError
 
-from app.llm.schema import LLMSummary
+from app.llm.schema import (
+    MAX_KEYWORDS,
+    MAX_SUMMARY_LINE_CHARS,
+    MAX_SUMMARY_LINES,
+    LLMSummary,
+)
+
+
+def _summary(lines, keywords=("x",)):
+    return LLMSummary(summary_lines=lines, keywords=list(keywords))
+
 
 # --- summary_lines: 강제하는 것 ----------------------------------------------
 
 
 def test_blank_lines_are_dropped():
-    summary = LLMSummary(summary_lines=[" 첫째 ", "", "  ", "둘째"], keywords=[])
+    summary = LLMSummary(summary_lines=[" 첫째 ", "", "  ", "둘째"], keywords=["x"])
     assert summary.summary_lines == ["첫째", "둘째"]
 
 
@@ -24,6 +35,8 @@ def test_blank_lines_are_dropped():
         [""],
         ["", "   "],
         ["\t", "\n", "　"],  # 탭·개행·전각 공백만 있는 줄도 빈 줄이다
+        ["\u200b"],  # 폭 없는 문자뿐인 줄은 보이지 않는 요약이다
+        ["\u200b \ufeff", "\n\u200d\n"],
     ],
 )
 def test_empty_summary_is_rejected(lines):
@@ -48,35 +61,84 @@ def test_summary_lines_is_required():
 )
 def test_summary_lines_wrong_type_is_rejected(lines):
     with pytest.raises(ValidationError):
-        LLMSummary(summary_lines=lines, keywords=[])
+        LLMSummary(summary_lines=lines, keywords=["x"])
 
 
-# --- summary_lines: 강제하지 않는 것 (현재 동작 고정) --------------------------
+# --- summary_lines: 고쳐서 받는 것 --------------------------------------------
 
 
-@pytest.mark.parametrize("count", [1, 2, 3, 4, 10])
-def test_summary_line_count_is_not_enforced(count):
-    # DESIGN·필드 설명은 "3줄 요약"이지만 스키마는 줄 수를 세지 않는다 — 1줄도 10줄도 통과.
-    # 줄 수는 프롬프트에만 맡겨져 있다. 강제하기로 하면 이 테스트를 고친다.
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_one_to_three_lines_are_kept(count):
+    # 3줄이 목표지만 1~2줄도 받는다 — 두 문장뿐인 글에 3줄을 강제하면 지어내거나 park된다
     lines = [f"줄 {i}" for i in range(count)]
-    assert LLMSummary(summary_lines=lines).summary_lines == lines
+    assert _summary(lines).summary_lines == lines
 
 
-def test_newline_inside_a_line_is_kept():
-    # 한 항목 안의 개행은 쪼개지 않는다 → 저장 시 "\n".join 하면 줄 수가 늘어난다
-    assert LLMSummary(summary_lines=["첫째\n둘째"]).summary_lines == ["첫째\n둘째"]
+@pytest.mark.parametrize("count", [4, 10])
+def test_lines_beyond_three_are_dropped(count):
+    lines = [f"줄 {i}" for i in range(count)]
+    assert _summary(lines).summary_lines == lines[:MAX_SUMMARY_LINES] == ["줄 0", "줄 1", "줄 2"]
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        (["a\nb\nc"], ["a", "b", "c"]),  # 한 항목에 세 줄을 몰아 쓴 출력
+        (["a\n\nb"], ["a", "b"]),  # 안쪽 빈 줄 — 이메일에 빈 목록 항목으로 그려지던 것
+        (["a\r\nb"], ["a", "b"]),
+        (["첫째\n둘째", "셋째", "넷째"], ["첫째", "둘째", "셋째"]),  # 쪼갠 뒤에 3줄을 센다
+        (["  a  \n  ", "\n b"], ["a", "b"]),
+    ],
+)
+def test_newlines_inside_an_item_are_split(lines, expected):
+    summary = _summary(lines)
+    assert summary.summary_lines == expected
+    # 저장 형태("\n".join)의 줄 수가 summary_lines의 길이와 같다 — 빈 줄이 생기지 않는다
+    assert "\n".join(summary.summary_lines).split("\n") == expected
+
+
+def test_zero_width_characters_are_removed_from_lines():
+    assert _summary(["\u200b첫째\ufeff", "\u200b", "둘\u200c째"]).summary_lines == ["첫째", "둘째"]
+
+
+def test_overlong_line_is_truncated_not_rejected():
+    # 2만 자 한 줄(본문을 통째로 되뇌인 출력)도 거부하지 않고 자른다 — 앞부분은 쓸 수 있다
+    summary = _summary(["가" * 20_000, "둘째"])
+    first = summary.summary_lines[0]
+    assert len(first) == MAX_SUMMARY_LINE_CHARS
+    assert first.endswith("…")
+    assert first.startswith("가" * (MAX_SUMMARY_LINE_CHARS - 1))
+    assert summary.summary_lines[1] == "둘째"
+
+
+def test_line_at_the_length_limit_is_untouched():
+    line = "가" * MAX_SUMMARY_LINE_CHARS
+    assert _summary([line]).summary_lines == [line]
 
 
 # --- keywords ----------------------------------------------------------------
 
 
-def test_keywords_default_to_empty_list():
-    assert LLMSummary(summary_lines=["x"]).keywords == []
+def test_keywords_are_required():
+    # 기본값(빈 목록)으로 통과하면 키워드 0개 요약이 캐시된다
+    with pytest.raises(ValidationError):
+        LLMSummary(summary_lines=["x"])  # type: ignore[call-arg]
 
 
-def test_empty_keywords_are_allowed():
-    # 키워드가 없어도 요약은 유효하다 — 점수가 0이 되어 다이제스트에서 빠질 뿐
-    assert LLMSummary(summary_lines=["x"], keywords=[]).keywords == []
+@pytest.mark.parametrize(
+    "keywords",
+    [
+        [],
+        [""],
+        ["", " ", "\u200b"],  # 예전에는 ['\u200b'] 하나가 남아 통과했다
+        ["\t", "\ufeff"],
+    ],
+)
+def test_zero_keywords_after_normalization_is_rejected(keywords):
+    # 키워드 0개 → Jaccard가 항상 0 → 어떤 관심사에도 뽑히지 않는 요약이 영구 캐시된다.
+    # 영구 오류로 드러나야 dead-letter에 남아 운영자가 볼 수 있다
+    with pytest.raises(ValidationError):
+        LLMSummary(summary_lines=["x"], keywords=keywords)
 
 
 @pytest.mark.parametrize(
@@ -96,11 +158,29 @@ def test_keywords_wrong_type_is_rejected(keywords):
         LLMSummary(summary_lines=["x"], keywords=keywords)
 
 
-def test_keywords_are_kept_raw_not_normalized():
-    # 스키마는 정규화하지 않는다(모듈 docstring) — 저장 직전 normalize_keywords가 담당.
-    # 대소문자·별칭·공백·빈 값·중복이 그대로 남는다
-    raw = ["Docker", "도커", "  AWS   Lambda ", "", "   ", "Docker"]
-    assert LLMSummary(summary_lines=["x"], keywords=raw).keywords == raw
+def test_keywords_are_normalized_with_the_shared_function():
+    # user_interests와 같은 함수(app/keywords.py)를 탄다 — 대소문자·별칭·공백·전각·폭 없는
+    # 문자가 접히고, 빈 값과 중복은 빠지고, 첫 등장 순서는 남는다 (CLAUDE.md 절대 규칙 6)
+    raw = ["Docker", "도커", "  AWS   Lambda ", "", "   ", "Docker", "Ｐｙｔｈｏｎ", "\u200bCI/CD"]
+    assert _summary(["x"], raw).keywords == ["docker", "aws lambda", "python", "ci/cd"]
+
+
+@pytest.mark.parametrize("count", [1, 5, MAX_KEYWORDS])
+def test_keywords_up_to_the_limit_are_kept(count):
+    keywords = [f"k{i}" for i in range(count)]
+    assert _summary(["x"], keywords).keywords == keywords
+
+
+def test_keywords_beyond_the_limit_keep_the_first_ones():
+    # 40개짜리 출력은 거부하지 않고 앞 8개만 남긴다 — 합집합이 커지면 Jaccard가 깎인다
+    keywords = [f"k{i}" for i in range(40)]
+    assert _summary(["x"], keywords).keywords == keywords[:MAX_KEYWORDS]
+
+
+def test_keyword_limit_counts_after_dedup():
+    # 중복을 걷어낸 뒤에 센다 — 같은 키워드 반복이 뒤쪽의 다른 키워드를 밀어내지 않는다
+    keywords = ["Docker"] * 10 + [f"k{i}" for i in range(7)]
+    assert _summary(["x"], keywords).keywords == ["docker"] + [f"k{i}" for i in range(7)]
 
 
 # --- 여분 필드 ----------------------------------------------------------------
