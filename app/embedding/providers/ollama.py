@@ -15,7 +15,7 @@ logger = logging.getLogger("lede.embedding.ollama")
 
 def _parse_embeddings(data: dict[str, Any], expected: int) -> list[list[float]]:
     """Ollama /api/embed 응답 → 벡터 목록. 개수 불일치·누락이면 EmbeddingError."""
-    embeddings = data.get("embeddings")
+    embeddings: list[list[float]] | None = data.get("embeddings")
     if not embeddings or len(embeddings) != expected:
         raise EmbeddingError(f"ollama embed: 예상 {expected}개, 실제 {data!r}"[:200])
     return embeddings

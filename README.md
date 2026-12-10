@@ -137,13 +137,14 @@ pytest -x -q tests/test_worker.py     # 워커 잡(재시도 변환) 빠른 검�
 TEST_DATABASE_URL=... pytest -m integration   # 실 Postgres 통합 테스트
 alembic upgrade head                  # 마이그레이션
 ruff check . && ruff format .         # 린트 + 포맷
+mypy                                  # 정적 타입 검사 (Protocol 구현체 정합성)
 ```
 
 ---
 
 ## 기술 스택
 
-Python 3.12 · FastAPI · Arq · APScheduler · PostgreSQL · Redis · SQLAlchemy(async)/asyncpg · Alembic · httpx · feedparser · Docker Compose · uv · pytest · ruff
+Python 3.12 · FastAPI · Arq · APScheduler · PostgreSQL · Redis · SQLAlchemy(async)/asyncpg · Alembic · httpx · feedparser · Docker Compose · uv · pytest · ruff · mypy
 
 > Celery는 검토 후 의도적으로 기각(async 일관성). 근거: DESIGN §2.
 
@@ -151,9 +152,9 @@ Python 3.12 · FastAPI · Arq · APScheduler · PostgreSQL · Redis · SQLAlchem
 
 ## 스코프 / 로드맵
 
-**구현 완료**: RSS **다중 소스**(어피티·토스·네이버 D2) + content_hash·URL 중복 제거 / LLM 요약(캐싱) / 관심사 등록 + **점수 전략 스위치(Jaccard ↔ 임베딩 코사인)** / 일일 다이제스트(idempotent) / 실패 처리(재시도·dead-letter park) / 스케줄 자동화 / 구조화 JSON 로깅 / **임베딩 저장(pgvector) + embed_pending** / CI(단위+통합) + 통합 테스트.
+**구현 완료**: RSS **다중 소스**(어피티·토스·네이버 D2) + content_hash·URL 중복 제거 / LLM 요약(캐싱) / 관심사 등록 + **점수 전략 스위치(Jaccard ↔ 임베딩 코사인)** / 일일 다이제스트(idempotent) / 실패 처리(재시도·dead-letter park) / 스케줄 자동화 / 구조화 JSON 로깅 / **임베딩 저장(pgvector) + embed_pending** / CI(린트·타입 검사·단위+통합 테스트·이미지 빌드).
 
-**미구현**: SES 실발송 — `EmailSender` 추상화와 발송 재시도는 있지만 구현체는 `FakeEmailSender`뿐 (렌더 결과는 [docs/samples/](docs/samples/)). mypy([TODO](docs/TODO_MYPY.md)), 수집 fan-out([TODO](docs/TODO_FANOUT.md)).
+**미구현**: SES 실발송 — `EmailSender` 추상화와 발송 재시도는 있지만 구현체는 `FakeEmailSender`뿐 (렌더 결과는 [docs/samples/](docs/samples/)). 수집 fan-out([TODO](docs/TODO_FANOUT.md)).
 
 | 버전 | 계획 |
 |------|------|
@@ -170,7 +171,7 @@ Python 3.12 · FastAPI · Arq · APScheduler · PostgreSQL · Redis · SQLAlchem
 - [docs/DESIGN.md](docs/DESIGN.md) — 기술 결정·메커니즘·성공 기준 (SSOT)
 - [docs/samples/](docs/samples/) — 산출물 예시(렌더된 다이제스트 이메일)
 - [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) — 기획 원본 · [docs/lede_interest_score.md](docs/lede_interest_score.md) — 점수 함수 초안(DESIGN §5로 흡수) · [docs/OLLAMA.md](docs/OLLAMA.md) — 로컬 LLM(Ollama) 설정
-- [docs/TODO_MYPY.md](docs/TODO_MYPY.md) · [docs/TODO_FANOUT.md](docs/TODO_FANOUT.md) — 알고 미룬 작업과 전환 조건
+- [docs/TODO_FANOUT.md](docs/TODO_FANOUT.md) — 알고 미룬 작업과 전환 조건 · [docs/TODO_MYPY.md](docs/TODO_MYPY.md) — mypy 도입 기록(완료)
 - [docs/ANTHROPIC-실측.md](docs/ANTHROPIC-실측.md) — Anthropic 경로 실측
 - [docs/notes/](docs/notes/) — 개인 정리(포트폴리오 요약·면접 준비·학습 기록). 설계 문서가 아니며 코드보다 늦게 갱신될 수 있음
 

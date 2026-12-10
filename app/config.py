@@ -24,7 +24,7 @@ class Settings(BaseSettings):
 
     # 영속 / 캐시
     database_url: str = "postgresql+asyncpg://lede:lede@postgres:5432/lede"
-    redis_url: RedisDsn = "redis://redis:6379/0"
+    redis_url: RedisDsn = RedisDsn("redis://redis:6379/0")
 
     # LLM — 기본은 가짜 provider(비용 0). 공급자 선택 근거는 DESIGN §11
     llm_provider: Literal["fake", "anthropic", "ollama"] = "fake"

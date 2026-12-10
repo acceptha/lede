@@ -31,6 +31,11 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
 
+      # Protocol 구현체(provider·sender)의 시그니처 정합성 — pytest는 Fake만 주입하므로
+      # 실제 구현체가 인터페이스와 어긋나도 테스트로는 드러나지 않는다.
+      - name: Type check (mypy)
+        run: uv run mypy
+
       - name: Test (unit, DB 불필요)
         run: uv run pytest -q -m "not integration"
 

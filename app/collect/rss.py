@@ -51,8 +51,8 @@ def _extract_body(entry: Any) -> str:
     """본문 추출: content[].value(전문) 우선, 없으면 summary(요약)."""
     contents = entry.get("content")
     if contents:
-        return contents[0].get("value", "")
-    return entry.get("summary", "")
+        return str(contents[0].get("value", ""))
+    return str(entry.get("summary", ""))
 
 
 def _extract_published(entry: Any) -> datetime | None:
@@ -60,7 +60,8 @@ def _extract_published(entry: Any) -> datetime | None:
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed is None:
         return None
-    return datetime(*parsed[:6], tzinfo=UTC)
+    year, month, day, hour, minute, second = parsed[:6]
+    return datetime(year, month, day, hour, minute, second, tzinfo=UTC)
 
 
 def parse_feed(raw: bytes) -> list[RawEntry]:

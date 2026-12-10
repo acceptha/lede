@@ -13,7 +13,7 @@ RSS 수집 → LLM 요약 → 관심사 점수 필터 → 일일 다이제스트
 **MVP 완료 + V3 일부 구현** (DESIGN.md §7·§9·§10)
 - 완료: RSS 다중 소스(3곳) · LLM 요약(캐싱) · 관심사 API + Jaccard top-N · 일일 다이제스트(idempotent) · 재시도/dead-letter · 스케줄러 · CI
 - V3 일부: 임베딩 provider(ollama bge-m3) + pgvector 저장 + 점수 전략 스위치(`SCORING_STRATEGY=jaccard|embedding`)
-- 미완: **SES 실발송**(sender는 Fake만 — DESIGN §8), mypy(docs/TODO_MYPY.md), 수집 fan-out(docs/TODO_FANOUT.md)
+- 미완: **SES 실발송**(sender는 Fake만 — DESIGN §8), 수집 fan-out(docs/TODO_FANOUT.md)
 
 <!-- 단계 전환 시 이 섹션만 갱신: 0단계 → MVP → V2... -->
 
@@ -37,6 +37,7 @@ uv sync --extra dev               # 로컬 환경 (uv.lock 고정). 의존성을
 alembic upgrade head              # DB 마이그레이션 적용
 alembic revision --autogenerate -m "msg"  # 마이그레이션 생성
 ruff check . && ruff format .     # 린트 + 포맷
+mypy                              # 정적 타입 검사 (Protocol 구현체 정합성, 설정은 pyproject.toml)
 ```
 
 ## 절대 규칙
@@ -71,7 +72,7 @@ ruff check . && ruff format .     # 린트 + 포맷
 - 메시지: conventional commits. scope 사용 — `feat(collector):`, `feat(llm):`, `fix(digest):`, `test(scoring):`, `chore(docker):`, `docs:`
 - 제목은 영어 명령형 50자 이내. 본문에는 "왜"를 쓴다 (무엇은 diff가 말해준다). 설계 결정과 연결되면 본문에 `DESIGN.md §N` 참조
 - 커밋 단위: 하나의 논리적 변경 = 하나의 커밋. "여러 작업을 한 덩어리로" 커밋하지 말 것. 마이그레이션은 그것을 사용하는 코드와 같은 커밋에
-- 커밋 전 `ruff check . && pytest` 통과 필수. 깨진 상태로 커밋하지 않는다
+- 커밋 전 `ruff check . && mypy && pytest` 통과 필수. 깨진 상태로 커밋하지 않는다
 - 커밋 메시지에 Claude 코오서/Generated-with 푸터 붙이지 않는다
 - `git push`는 명시적으로 요청받았을 때만. `--force`, `--no-verify`, 히스토리 재작성(rebase/amend로 푸시된 커밋 수정) 금지
 - `.env`, 시크릿, `__pycache__` 등은 커밋 금지 — 스테이징 전 `git status`로 확인

@@ -5,9 +5,9 @@ delete: 행을 지워 park를 푼다 → 다음 실행에서 그 글을 다시 �
 실패가 영속되어 "어떤 글이 왜 실패했는지"가 남고, 임계 초과 시 재시도에서 제외된다.
 """
 
-from typing import Protocol
+from typing import Any, Protocol, cast
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import CursorResult, delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,7 +48,7 @@ class SqlDeadLetterRepository:
                 DeadLetter.content_id.is_not(None),
             )
         )
-        return set(rows)
+        return {content_id for content_id in rows if content_id is not None}
 
     async def list(self) -> list[DeadLetter]:
         result = await self._session.execute(
@@ -57,7 +57,8 @@ class SqlDeadLetterRepository:
         return list(result.scalars().all())
 
     async def delete(self, dead_letter_id: int) -> bool:
-        result = await self._session.execute(
-            delete(DeadLetter).where(DeadLetter.id == dead_letter_id)
+        result = cast(
+            CursorResult[Any],
+            await self._session.execute(delete(DeadLetter).where(DeadLetter.id == dead_letter_id)),
         )
         return result.rowcount > 0

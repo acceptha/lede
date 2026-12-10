@@ -5,9 +5,9 @@
 Protocol로 추상화해 API 테스트는 FakeRepo를 주입한다.
 """
 
-from typing import Protocol
+from typing import Any, Protocol, cast
 
-from sqlalchemy import delete, select
+from sqlalchemy import CursorResult, delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,8 +57,15 @@ class SqlInterestRepository:
 
     async def remove(self, keyword: str) -> bool:
         uid = await self._user_id()
-        result = await self._session.execute(
-            delete(UserInterest).where(UserInterest.user_id == uid, UserInterest.keyword == keyword)
+        # DML의 결과는 CursorResult다(rowcount가 여기 있다). execute의 반환 타입 선언은
+        # 더 넓은 Result라 좁혀 준다.
+        result = cast(
+            CursorResult[Any],
+            await self._session.execute(
+                delete(UserInterest).where(
+                    UserInterest.user_id == uid, UserInterest.keyword == keyword
+                )
+            ),
         )
         await self._session.commit()
         return result.rowcount > 0

@@ -13,7 +13,7 @@ def deterministic_backoff(attempt: int, base: float = 2.0) -> float:
 
     attempt=1 → base, 2 → 2·base, 3 → 4·base … (지수, 무작위화 없음).
     """
-    return base * (2 ** (attempt - 1))
+    return base * 2.0 ** (attempt - 1)
 
 
 def full_jitter(attempt: int, base: float = 2.0) -> float:
@@ -21,4 +21,4 @@ def full_jitter(attempt: int, base: float = 2.0) -> float:
 
     상한은 지수로 키우되 실제 대기는 [0, 상한) 균등 무작위 → 재시도 파도를 분산.
     """
-    return random.uniform(0, base * (2 ** (attempt - 1)))
+    return random.uniform(0, deterministic_backoff(attempt, base))

@@ -58,7 +58,7 @@ class DigestRepository:
             .where(Summary.embedding.is_not(None))
         )
         rows = (await self._session.execute(stmt)).all()
-        return [(cid, list(emb)) for cid, emb in rows]
+        return [(cid, list(emb)) for cid, emb in rows if emb is not None]
 
     async def get_by_date(self, *, user_id: int, digest_date: date) -> Digest | None:
         return await self._session.scalar(

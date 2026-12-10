@@ -44,7 +44,7 @@ MAX_TRIES = 4
 
 
 def _job_try(ctx: dict) -> int:
-    return ctx.get("job_try", 1)
+    return int(ctx.get("job_try", 1))
 
 
 async def ping(ctx: dict) -> str:

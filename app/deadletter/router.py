@@ -8,6 +8,7 @@ DELETE는 park를 푸는 수단이다. 원인을 고친 뒤(프롬프트 수정,
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.models import DeadLetter
 from app.db.session import get_session
 from app.deadletter.repository import DeadLetterRepository, SqlDeadLetterRepository
 from app.deadletter.schema import DeadLetterOut
@@ -24,7 +25,8 @@ def get_deadletter_repo(
 @router.get("", response_model=list[DeadLetterOut])
 async def list_dead_letters(
     repo: DeadLetterRepository = Depends(get_deadletter_repo),
-) -> list[DeadLetterOut]:
+) -> list[DeadLetter]:
+    # ORM 행을 그대로 돌려준다 — 응답 형태로의 변환은 response_model이 한다
     return await repo.list()
 
 

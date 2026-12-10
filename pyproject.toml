@@ -25,6 +25,7 @@ dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",
     "ruff>=0.4",
+    "mypy>=1.10",
 ]
 
 [build-system]
@@ -46,6 +47,24 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.ruff.lint.flake8-bugbear]
 # FastAPI 의존성 주입은 기본값에서 호출하는 게 정석 → B008 예외 처리
 extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Path", "fastapi.Body"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["app"]
+# Protocol 구현체(provider·sender)는 상속이 없어 런타임도 pytest도 시그니처를 확인하지
+# 않는다(테스트는 Fake만 주입). factory의 반환 타입 선언이 mypy의 검사 지점이 된다.
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_return_any = true
+no_implicit_optional = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+
+# 타입 스텁이 없는 서드파티
+[[tool.mypy.overrides]]
+module = ["feedparser.*", "arq.*", "pgvector.*", "apscheduler.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
