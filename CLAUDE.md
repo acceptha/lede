@@ -35,10 +35,12 @@ pytest -x -q tests/test_worker.py     # 워커 잡(재시도 변환) 빠른 검�
 TEST_DATABASE_URL=... pytest -m integration   # 파이프라인 본체 — 실 Postgres 필요
 uv sync --extra dev               # 로컬 환경 (uv.lock 고정). 의존성을 바꾸면 `uv lock` 후 lock도 커밋
 alembic upgrade head              # DB 마이그레이션 적용
-alembic revision --autogenerate -m "msg"  # 마이그레이션 생성
+alembic revision --autogenerate --rev-id 0006 -m "msg"  # 마이그레이션 생성 — --rev-id는 alembic/versions 최신 파일의 다음 번호
 ruff check . && ruff format .     # 린트 + 포맷
 mypy                              # 정적 타입 검사 (Protocol 구현체 정합성, 설정은 pyproject.toml)
 ```
+
+`alembic.ini`는 ASCII로만 유지한다 — 한글 주석을 넣으면 cp949 Windows에서 Alembic이 설정 파일을 읽다 죽는다.
 
 ## 절대 규칙
 
@@ -83,4 +85,5 @@ mypy                              # 정적 타입 검사 (Protocol 구현체 정
 - 설계 결정 변경이 필요하면 DESIGN.md 수정을 먼저 제안 (문서가 SSOT)
 - 성공 기준(DESIGN.md §9)에 영향을 주는 변경은 해당 항목을 명시적으로 언급
 - 잡(`app/worker.py`)은 얇게 유지한다 — 로직은 `app/*/pipeline.py`에 세션·provider를 인자로 받는 함수로 두고, 잡은 그것을 부른 뒤 결과를 Arq `Retry`로 옮기기만 한다
+- 잡은 둘이다: `run_pipeline`(수집 → 요약 → 임베딩)이 끝나면서 `build_and_send_digest`를 별도 잡으로 건다. 재시도 횟수를 단계끼리 나눠 쓰지 않기 위한 분리다(DESIGN.md §5) — 발송을 `run_pipeline` 안에서 직접 부르지 말 것
 - 모든 파이프라인 작업(collect/summarize/send)에는 테스트를 함께 작성 — 본체는 `tests/integration/`(실 DB), 잡의 재시도 변환은 `tests/test_worker.py`. 점수 함수 테스트에 정규화 케이스(대소문자, 한/영 별칭) 포함
