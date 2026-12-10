@@ -217,3 +217,34 @@ async def test_options_set_context_window_and_optional_gpu_layers():
 
     # 0도 "지정됨"이다(CPU 전용) — falsy라고 빠뜨리면 안 된다
     assert (await _sent_options(num_gpu=0))["num_gpu"] == 0
+
+
+# --- 타임아웃: 연결은 짧게, 읽기는 길게 ------------------------------------------
+
+
+async def _sent_timeout(**kwargs) -> dict:
+    """provider가 만든 클라이언트의 타임아웃 — 실제 요청에 실려 나간 값으로 확인한다."""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, json=_OK_BODY)
+
+    provider = _provider(handler, **kwargs)
+    await provider.summarize(title="t", body="b")
+    await provider.aclose()
+    return seen[0]
+
+
+async def test_connect_timeout_is_short_and_read_timeout_stays_long():
+    # 패킷이 버려지는 호스트에서 시도마다 120초를 기다리면 3회 연속 실패까지 360초다.
+    # 연결만 5초로 끊고, 모델 로딩·생성을 기다리는 읽기는 120초 그대로 둔다.
+    timeout = await _sent_timeout()
+    assert timeout["connect"] == 5.0
+    assert timeout["read"] == 120.0
+
+
+async def test_timeout_argument_sets_read_not_connect():
+    timeout = await _sent_timeout(timeout=30.0)
+    assert timeout["connect"] == 5.0
+    assert timeout["read"] == 30.0
