@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlalchemy.exc import DBAPIError, InterfaceError, ProgrammingError
 
 import app.collect.pipeline as collect_pipeline
 from app.collect.hashing import compute_content_hash
@@ -16,6 +17,7 @@ from app.collect.rss import (
     USER_AGENT,
     FeedFetchError,
     FeedTooLargeError,
+    FeedUrlError,
     RawEntry,
     fetch_feed,
     parse_feed,
@@ -369,6 +371,74 @@ def test_parse_feed_keeps_raw_body_so_content_hash_is_unchanged() -> None:
     assert compute_content_hash(entry.body) == compute_content_hash(html)
 
 
+# --- DB에 넣을 수 없는 글자: 글을 버리지 않고 그 글자만 지운다 ----------------------
+# NUL은 Postgres text에 들어가지 않고, 짝 없는 서로게이트는 UTF-8로 바꿀 수 없다.
+# 걸러내지 않으면 글 하나가 수집 전체와 그날의 요약을 멈춘다.
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "expected_title", "expected_body"),
+    [
+        pytest.param("Hello", "body text", "Hello", "body text", id="clean-entry-unchanged"),
+        pytest.param("He&#0;llo", "body text", "Hello", "body text", id="nul-reference-in-title"),
+        pytest.param("Hello", "body&#0; text", "Hello", "body text", id="nul-reference-in-body"),
+        pytest.param("He\x00llo", "body\x00 text", "Hello", "body text", id="raw-nul-bytes"),
+        pytest.param(
+            "Hello",
+            "<![CDATA[<p>body\x00 text</p>]]>",
+            "Hello",
+            "<p>body text</p>",
+            id="nul-inside-cdata",
+        ),
+        # 서로게이트 참조는 feedparser.parse를 문서째로 죽인다 → 파싱 전에 지운다
+        pytest.param("Hello", "body&#xD800; text", "Hello", "body text", id="lone-surrogate-hex"),
+        pytest.param("He&#56320;llo", "body text", "Hello", "body text", id="lone-surrogate-dec"),
+        pytest.param("Hello", "body&#x110000; text", "Hello", "body text", id="beyond-unicode"),
+        pytest.param(
+            "Hello", "body&#99999999999999999999; text", "Hello", "body text", id="absurdly-long"
+        ),
+        # 정상 참조는 그대로 글자가 된다
+        pytest.param(
+            "Q&amp;A &#x1F600;",
+            "caf&#233; &#x1F600;",
+            "Q&A \U0001f600",
+            "caf\u00e9 \U0001f600",
+            id="valid-references-kept",
+        ),
+    ],
+)
+def test_parse_feed_removes_characters_the_database_cannot_store(
+    title: str, body: str, expected_title: str, expected_body: str
+) -> None:
+    raw = _rss(_item(title=title, body=body) + _item(title="Next", link="https://example.com/n"))
+    first, second = parse_feed(raw)  # 문제 글도, 그 뒤의 글도 수집된다
+    assert (first.title, first.body, first.url) == (
+        expected_title,
+        expected_body,
+        "https://example.com/a",
+    )
+    assert second.title == "Next"
+
+
+def test_parse_feed_removes_nul_from_the_link() -> None:
+    (entry,) = parse_feed(_rss(_item(link="https://example.com/a&#0;b")))
+    assert entry.url == "https://example.com/ab"
+
+
+async def test_content_hash_is_computed_from_the_sanitised_body() -> None:
+    # 저장되는 본문과 해시가 어긋나지 않아야 한다 — 해시는 지운 뒤의 본문으로 계산한다.
+    # 그래서 NUL만 다른 같은 글은 같은 해시가 된다(중복으로 걸린다).
+    async def fetch(url: str) -> bytes:
+        return _rss(_item(body="body&#0; text"))
+
+    sink = FakeSink()
+    await collect_source(source_id=1, feed_url="x", fetch=fetch, sink=sink)
+
+    (row,) = sink.rows
+    assert row["body"] == "body text"
+    assert row["content_hash"] == compute_content_hash("body text")
+
+
 # --- 제목: HTML 타입일 때만 태그·엔티티를 푼다 -------------------------------------
 
 
@@ -504,6 +574,26 @@ async def test_fetch_feed_wraps_transport_errors(exc_type: type[httpx.TransportE
             await fetch_feed("https://example.com/feed", client)
     # 수집 로직은 httpx 타입을 모른다 — 원인은 __cause__로만 남는다
     assert isinstance(excinfo.value.__cause__, exc_type)
+
+
+@pytest.mark.parametrize("url", ["http://[::1", "https://exa\x00mple.com/feed"])
+async def test_fetch_feed_wraps_invalid_url_without_sending_a_request(url: str):
+    # httpx.InvalidURL은 httpx.HTTPError의 하위 타입이 아니다 — 따로 감싸지 않으면
+    # 잘못 등록된 소스 하나가 수집 전체를 죽인다
+    sent = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        sent += 1
+        return httpx.Response(200, content=SAMPLE_RSS)
+
+    async with _client(handler) as client:
+        with pytest.raises(FeedUrlError) as excinfo:
+            await fetch_feed(url, client)
+
+    assert isinstance(excinfo.value, FeedFetchError)  # "이 소스는 실패"로 격리된다
+    assert isinstance(excinfo.value.__cause__, httpx.InvalidURL)
+    assert sent == 0
 
 
 # --- fetch: 크기·전체 시간 상한 ----------------------------------------------
@@ -648,8 +738,14 @@ async def test_fetch_feed_bounds_total_time_before_headers_arrive():
 
 
 class _FakeSession:
+    def __init__(self) -> None:
+        self.rollbacks = 0
+
     async def commit(self) -> None:
         return None
+
+    async def rollback(self) -> None:
+        self.rollbacks += 1
 
 
 async def _collect_failing_with(monkeypatch, error: FeedFetchError) -> tuple[int, list[float], int]:
@@ -685,11 +781,74 @@ async def test_oversize_feed_is_not_retried(monkeypatch):
     assert (calls, slept, failed) == (1, [], 1)
 
 
+async def test_invalid_feed_url_is_not_retried(monkeypatch):
+    calls, slept, failed = await _collect_failing_with(monkeypatch, FeedUrlError("bad url"))
+    # 다시 해도 같은 URL이다 — 크기 초과와 같은 방식으로 바로 포기한다
+    assert (calls, slept, failed) == (1, [], 1)
+
+
 async def test_other_fetch_errors_are_still_retried(monkeypatch):
     calls, slept, failed = await _collect_failing_with(monkeypatch, FeedFetchError("timeout"))
     assert calls == 3
     assert len(slept) == 2  # 시도 사이마다 한 번씩
     assert failed == 1
+
+
+# --- 수집 루프: DB 오류 중 격리하지 않는 것 -----------------------------------
+# 격리되는 경우(DB가 한 소스의 값을 거부)는 실 DB로 tests/integration이 검증한다.
+# 여기서는 "소스 탓이 아닌 DB 오류는 삼키지 않는다"만 본다.
+
+
+async def _collect_with_db_error(monkeypatch, error: Exception) -> tuple[list[str], _FakeSession]:
+    """첫 소스에서 error가 날 때 (수집을 시도한 URL 목록, 세션)."""
+
+    async def two_feeds(session):
+        return [
+            SimpleNamespace(source_id=1, feed_url="https://example.com/one"),
+            SimpleNamespace(source_id=2, feed_url="https://example.com/two"),
+        ]
+
+    monkeypatch.setattr(collect_pipeline, "list_source_feeds", two_feeds)
+    tried: list[str] = []
+
+    async def collect_source(*, source_id, feed_url, fetch, sink):
+        tried.append(feed_url)
+        raise error
+
+    monkeypatch.setattr(collect_pipeline, "collect_source", collect_source)
+    session = _FakeSession()
+
+    async def fetch(url: str) -> bytes:
+        return SAMPLE_RSS
+
+    async def sleep(seconds: float) -> None:
+        return None
+
+    await collect_pipeline.collect_all_sources(
+        session,  # type: ignore[arg-type]
+        fetch=fetch,
+        max_tries=3,
+        sleep=sleep,
+    )
+    return tried, session
+
+
+async def test_lost_connection_stops_collection_instead_of_failing_every_source(monkeypatch):
+    # 커넥션이 끊기면 남은 소스도 전부 같은 이유로 실패한다 — 하나씩 "실패"로 세지 않고 멈춘다
+    gone = DBAPIError("INSERT ...", {}, Exception("connection is closed"))
+    gone.connection_invalidated = True
+
+    with pytest.raises(DBAPIError):
+        await _collect_with_db_error(monkeypatch, gone)
+
+
+@pytest.mark.parametrize("error_type", [ProgrammingError, InterfaceError])
+async def test_schema_or_driver_errors_are_not_counted_as_a_failed_source(
+    monkeypatch, error_type: type[DBAPIError]
+):
+    # 없는 테이블·드라이버 오용은 코드 오류다 — "소스 실패"로 집계하면 버그가 가려진다
+    with pytest.raises(error_type):
+        await _collect_with_db_error(monkeypatch, error_type("INSERT ...", {}, Exception("boom")))
 
 
 # --- collect orchestration -------------------------------------------------

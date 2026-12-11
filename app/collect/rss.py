@@ -6,6 +6,7 @@ fetch_feed: 네트워크 I/O만 (async). parse_feed: 받아온 바이트를 파�
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -59,6 +60,59 @@ class FeedTooLargeError(FeedFetchError):
     FeedFetchError의 하위 타입이라 "이 소스는 실패"로 격리되는 것은 같고, 재시도 루프
     (app/collect/pipeline.py)만 이 타입을 보고 바로 포기한다.
     """
+
+
+class FeedUrlError(FeedFetchError):
+    """등록된 피드 URL 자체가 잘못됨(`http://[::1` 등). 다시 해도 같은 URL이라 재시도하지 않는다.
+
+    FeedTooLargeError와 같은 방식이다 — "이 소스는 실패"로 격리되고 재시도만 건너뛴다.
+    httpx는 이것을 요청을 만들기도 전에 httpx.InvalidURL로 알리는데, 이 타입은
+    httpx.HTTPError의 하위 타입이 아니다 — 따로 감싸지 않으면 수집 전체가 죽는다.
+    """
+
+
+# DB에 넣을 수 없는 글자: NUL과 짝 없는 서로게이트.
+# - NUL(U+0000): Postgres의 text는 NUL을 담지 못한다(invalid byte sequence for encoding
+#   "UTF8": 0x00). 피드에 `&#0;`이나 NUL 바이트가 있으면 feedparser가 그대로 넘겨준다.
+# - 서로게이트(U+D800–U+DFFF): 파이썬 str 안에서는 전부 "짝 없는" 것이다(짝이 맞으면 한
+#   글자로 합쳐져 있다). UTF-8로 바꿀 수 없어 해시 계산·DB 전송에서 UnicodeEncodeError가 난다.
+_UNSTORABLE_CHARS = re.compile(r"[\x00\ud800-\udfff]")
+
+# 숫자 문자 참조(`&#xD800;`, `&#55296;`). 값은 _drop_unconvertible_charrefs가 본다.
+_NUMERIC_CHARREF = re.compile(rb"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?")
+
+
+def _clean_text(value: str) -> str:
+    """피드에서 온 문자열에서 DB에 넣을 수 없는 글자를 지운다 (_UNSTORABLE_CHARS).
+
+    글자 하나 때문에 글을 버리지 않는다 — 지우고 나머지를 수집한다. parse_feed가 피드에서
+    꺼낸 모든 문자열(제목·본문·링크)에 이 함수를 태운다.
+    """
+    return _UNSTORABLE_CHARS.sub("", value)
+
+
+def _drop_unconvertible_charrefs(raw: bytes) -> bytes:
+    """글자로 바꿀 수 없는 숫자 문자 참조를 파싱 전에 지운다.
+
+    서로게이트(`&#xD800;`)나 유니코드 범위 밖(`&#x110000;`) 참조가 하나라도 있으면
+    feedparser.parse가 문서 전체에서 예외로 죽는다(실측: UnicodeEncodeError·ValueError —
+    엄격한 XML 파서가 거부한 뒤 넘어가는 느슨한 파서가 chr()·encode()를 그대로 부른다).
+    항목을 꺼내기도 전이라 _clean_text로는 막을 수 없다. 그래서 바이트 단계에서 지운다.
+    정상 참조(`&#x1F600;`, `&amp;`)는 건드리지 않는다. `&#0;`은 feedparser가 NUL로 바꿔
+    넘겨주므로 여기가 아니라 _clean_text가 맡는다.
+    """
+
+    def drop_if_unconvertible(match: re.Match[bytes]) -> bytes:
+        hex_digits, dec_digits = match.groups()
+        # 자릿수가 터무니없이 긴 참조는 숫자로 바꿔 볼 것도 없이 범위 밖이다
+        if len(hex_digits or dec_digits) > 8:
+            return b""
+        code = int(hex_digits, 16) if hex_digits else int(dec_digits)
+        if 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
+            return b""
+        return match.group(0)
+
+    return _NUMERIC_CHARREF.sub(drop_if_unconvertible, raw)
 
 
 class RawEntry(BaseModel):
@@ -123,6 +177,12 @@ async def fetch_feed(
         raise FeedFetchError(f"{url}: total fetch time exceeded {total_timeout}s") from exc
     except httpx.HTTPError as exc:
         raise FeedFetchError(f"{url}: {exc!r}") from exc
+    except httpx.InvalidURL as exc:
+        # httpx 0.28의 예외 중 HTTPError 밖에 있는 것은 InvalidURL·CookieConflict·StreamError
+        # 셋이다. 입력(등록된 URL)이 원인인 것은 InvalidURL뿐이라 이것만 감싼다 — 리다이렉트
+        # 응답의 잘못된 Location은 httpx가 RemoteProtocolError(HTTPError)로 바꿔 준다.
+        # 나머지 둘은 클라이언트를 잘못 쓴 코드 오류라 그대로 올라가게 둔다.
+        raise FeedUrlError(f"{url}: {exc!r}") from exc
     return b"".join(chunks)
 
 
@@ -198,8 +258,18 @@ def parse_feed(raw: bytes) -> list[RawEntry]:
     글 한 건의 본문 길이에도 제한을 두지 않는다. 실질적인 상한은 fetch_feed의 피드 크기
     상한(max_bytes) 하나다 — 항목이 아무리 많고 글이 아무리 길어도 합쳐서 그 크기를
     넘지 못한다. LLM에 보내는 길이는 요약 단계가 따로 자른다(SUMMARIZE_MAX_CHARS).
+
+    DB에 넣을 수 없는 글자(NUL·짝 없는 서로게이트)는 글을 버리지 않고 그 글자만 지운다
+    (_drop_unconvertible_charrefs·_clean_text). 지운 뒤의 본문이 RawEntry.body이고
+    content_hash도 그 본문으로 계산되므로(app/collect/service.py) 저장된 본문과 해시가
+    어긋나지 않는다. 그런 글자가 없는 글은 한 글자도 바뀌지 않는다 — 기존 해시 그대로다.
     """
-    parsed = feedparser.parse(raw)
+    try:
+        parsed = feedparser.parse(_drop_unconvertible_charrefs(raw))
+    except (UnicodeError, ValueError) as exc:
+        # 안전망: 위에서 거른 것 말고도 feedparser가 입력 때문에 죽는 경로가 있을 수 있다.
+        # 이 한 줄(남이 만든 파서 + 믿을 수 없는 입력)에서 난 것만 "이 소스 실패"로 바꾼다.
+        raise FeedFetchError(f"feed parser failed: {exc!r}") from exc
     # feedparser는 RSS/Atom으로 인식한 문서에만 version을 채운다. bozo는 기준으로 쓰지
     # 않는다 — HTML 페이지는 bozo 없이 통과하고, 반대로 조금 깨진 진짜 피드엔 켜진다.
     if not parsed.get("version"):
@@ -207,8 +277,8 @@ def parse_feed(raw: bytes) -> list[RawEntry]:
     entries: list[RawEntry] = []
     bad_link = no_text = 0
     for entry in parsed.entries:
-        url = (entry.get("link") or "").strip()
-        body = _extract_body(entry).strip()
+        url = _clean_text(entry.get("link") or "").strip()
+        body = _clean_text(_extract_body(entry)).strip()
         if not url or not body:
             continue
         if not _is_web_link(url):
@@ -219,7 +289,7 @@ def parse_feed(raw: bytes) -> list[RawEntry]:
             continue
         entries.append(
             RawEntry(
-                title=_extract_title(entry),
+                title=_clean_text(_extract_title(entry)).strip(),
                 body=body,
                 url=url,
                 published_at=_extract_published(entry),
