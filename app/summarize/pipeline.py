@@ -18,6 +18,11 @@
 실패는 종류마다 구조화 로그를 한 줄 남긴다(content_id와 오류 문구 — 본문은 싣지 않는다).
 결과 dict에는 건수만 있어서, 로그가 없으면 "왜 미뤄졌는지"가 어디에도 남지 않는다.
 
+사용량(토큰·지연)은 provider가 값으로 돌려주고(app/llm/provider.py LLMUsage) 여기서 두 곳에
+옮긴다: 호출마다 `llm_usage` 로그 한 줄(content_id 포함), 그리고 SummarizeResult의 합계.
+합계는 잡이 이미 남기는 단계 결과에 실리므로 "오늘 실행이 토큰을 얼마나 썼는가"를 로그
+한 줄에서 읽는다. 실패한 호출도 센다 — 잘못된 출력은 토큰을 다 쓰고 난 실패다.
+
 dead-letter의 attempts는 "실행" 단위로 센다. 한 번 실패한 글은 재시도 간격
 (deadletter_retry_interval)이 지나기 전에는 다시 부르지 않는다 — 429로 잡이 몇 초 뒤
 처음부터 다시 돌 때 같은 글이 또 실패해 한 번의 스케줄 실행 안에서 park되는 것을 막는다.
@@ -28,7 +33,7 @@ skipped_concurrent=True로 돌아간다 — 같은 글로 LLM을 두 번 부르�
 """
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
@@ -41,6 +46,7 @@ from app.llm.provider import (
     LLMProvider,
     LLMRateLimitError,
     LLMTransientError,
+    LLMUsage,
 )
 from app.summarize.repository import SummaryRepository, summarize_run_lock
 from app.summarize.service import SummaryData, summarize_content
@@ -77,9 +83,33 @@ class SummarizeResult:
     config_error: bool = False
     # 다른 요약 실행이 진행 중이라 이번 실행은 아무것도 하지 않았다
     skipped_concurrent: bool = False
+    # --- 이 실행의 LLM 사용량 합계 (실패한 호출 포함). 금액은 없다 — 단가는 설정에 없다.
+    # compare=False: 지연은 실행마다 다르므로 "결과가 같은가"(==)는 위의 처리 결과만 본다.
+    # 사용량은 필드를 직접 읽어 확인한다.
+    llm_calls: int = field(default=0, compare=False)  # provider를 부른 횟수
+    input_tokens: int = field(default=0, compare=False)  # 캐시와 무관한 새 입력
+    output_tokens: int = field(default=0, compare=False)
+    cache_read_tokens: int = field(default=0, compare=False)
+    cache_creation_tokens: int = field(default=0, compare=False)
+    llm_latency_ms: int = field(default=0, compare=False)  # 호출 지연의 합
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+    def add_usage(self, usage: LLMUsage | None) -> None:
+        """호출 한 번을 합계에 더한다. usage가 None이면(사용량을 알리지 않은 실패) 횟수만.
+
+        None인 토큰 필드는 0으로 더한다 — 합계에서는 "그 공급자에 없는 값"과 "0"을 가를
+        필요가 없다(가르는 것은 호출별 로그의 null이다).
+        """
+        self.llm_calls += 1
+        if usage is None:
+            return
+        self.input_tokens += usage.input_tokens or 0
+        self.output_tokens += usage.output_tokens or 0
+        self.cache_read_tokens += usage.cache_read_tokens or 0
+        self.cache_creation_tokens += usage.cache_creation_tokens or 0
+        self.llm_latency_ms += usage.latency_ms
 
 
 async def summarize_pending_contents(
@@ -147,10 +177,45 @@ async def _summarize_batch(
     pending = [(row.id, row.title, row.content) for row in rows]
     await session.commit()  # 읽기 트랜잭션을 닫는다 — LLM 대기 동안 열어두지 않음
 
-    async def dead_letter(content_id: int, error: str) -> None:
-        await dead_letters.record(job_type=JOB_TYPE, content_id=content_id, error=error, now=now)
+    async def dead_letter(content_id: int, error: str, *, stage: str) -> None:
+        attempts = await dead_letters.record(
+            job_type=JOB_TYPE, content_id=content_id, error=error, now=now
+        )
         await session.commit()
         result.failed += 1
+        # parked: 이번 실패로 임계에 닿았다 → 이 글은 사람이 dead-letter 행을 지우기 전까지
+        # 다시 시도되지 않는다. 평범한 실패(다음 실행이 다시 시도)와 같은 경고로 남으면
+        # "글 하나가 영구 제외됐다"는 사건을 로그에서 골라낼 수 없다.
+        logger.warning(
+            "summarize_dead_lettered",
+            extra={
+                "event": "summarize_dead_lettered",
+                "content_id": content_id,
+                "stage": stage,
+                "attempts": attempts,
+                "parked": attempts >= deadletter_max_attempts,
+                "error": error[:LOG_ERROR_CHARS],
+            },
+        )
+
+    def track(content_id: int, usage: LLMUsage | None, *, ok: bool) -> None:
+        """provider 호출 한 번을 합계에 더하고 `llm_usage` 한 줄을 남긴다.
+
+        로그를 provider가 아니라 여기서 남기는 이유: content_id를 아는 곳이 여기다.
+        usage가 None이면(사용량을 싣지 않은 예외) 줄을 남기지 않는다 — 적을 숫자가 없고,
+        그 실패는 아래의 실패 로그가 따로 알린다.
+        """
+        result.add_usage(usage)
+        if usage is not None:
+            logger.info(
+                "llm_usage",
+                extra={
+                    "event": "llm_usage",
+                    "content_id": content_id,
+                    "ok": ok,
+                    **usage.as_log_fields(),
+                },
+            )
 
     consecutive_transient = 0
     for index, (content_id, title, body) in enumerate(pending):
@@ -164,6 +229,7 @@ async def _summarize_batch(
                 max_chars=max_chars,
             )
         except LLMRateLimitError as exc:
+            track(content_id, exc.usage, ok=False)
             result.rate_limited = True
             result.retry_after = exc.retry_after
             result.deferred += remaining
@@ -181,6 +247,7 @@ async def _summarize_batch(
         except LLMConfigError as exc:
             # 다음 글을 보내도 같은 답이 온다(틀린 키로 49번 더 부를 이유가 없다) → 즉시 중단.
             # warning이 아니라 error: 기다리면 풀리는 일이 아니라 사람이 설정을 고쳐야 한다.
+            track(content_id, exc.usage, ok=False)
             result.config_error = True
             result.deferred += remaining
             logger.error(
@@ -194,6 +261,7 @@ async def _summarize_batch(
             )
             break
         except LLMTransientError as exc:
+            track(content_id, exc.usage, ok=False)
             consecutive_transient += 1
             aborting = consecutive_transient >= TRANSIENT_ABORT_AFTER
             logger.warning(
@@ -213,20 +281,14 @@ async def _summarize_batch(
             result.deferred += 1
             continue
         except LLMError as exc:
-            await dead_letter(content_id, str(exc))
-            logger.warning(
-                "summarize_dead_lettered",
-                extra={
-                    "event": "summarize_dead_lettered",
-                    "content_id": content_id,
-                    "stage": "llm",
-                    "error": _clip(exc),
-                },
-            )
+            track(content_id, exc.usage, ok=False)
+            await dead_letter(content_id, str(exc), stage="llm")
             consecutive_transient = 0
             continue
 
-        # 여기까지 왔으면 공급자는 응답했다 → 저장 결과와 무관하게 연속 장애 카운터를 끊는다
+        # 여기까지 왔으면 공급자는 응답했다 → 저장 결과와 무관하게 연속 장애 카운터를 끊는다.
+        # 사용량도 저장 전에 센다: 저장이 거부돼도 토큰은 이미 썼다.
+        track(content_id, data.usage, ok=True)
         consecutive_transient = 0
         try:
             inserted = await _save(repo, dead_letters, content_id, data)
@@ -238,16 +300,7 @@ async def _summarize_batch(
             # 같은 글이 매 실행의 맨 앞에서 배치를 죽이고 뒤의 글은 영영 요약되지 않는다.
             await session.rollback()
             error = f"save failed: {type(exc.orig).__name__}: {exc.orig}"
-            await dead_letter(content_id, error)
-            logger.warning(
-                "summarize_dead_lettered",
-                extra={
-                    "event": "summarize_dead_lettered",
-                    "content_id": content_id,
-                    "stage": "save",
-                    "error": error[:LOG_ERROR_CHARS],
-                },
-            )
+            await dead_letter(content_id, error, stage="save")
             continue
         if inserted:
             result.summarized += 1

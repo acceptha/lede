@@ -6,6 +6,7 @@ Ollama 쪽은 httpx.MockTransport로 가짜 서버 응답을 흘려 embed() 본�
 """
 
 import json
+import logging
 from collections.abc import Callable
 
 import httpx
@@ -172,3 +173,60 @@ async def test_ollama_embed_connect_timeout_is_short_and_read_stays_long():
 
     assert seen[0]["connect"] == 5.0
     assert seen[0]["read"] == 60.0
+
+
+# --- 사용량 로그: 성공한 호출마다 embedding_usage 한 줄 -------------------------
+
+
+@pytest.fixture
+def embedding_log():
+    """lede.embedding.ollama 로거의 INFO 이상 레코드를 모은다.
+
+    caplog을 쓰지 않는 이유는 tests/test_rss.py의 rss_log와 같다('lede' 로거의 propagate가
+    실행 순서에 따라 꺼져 있다). 로거 수준도 여기서 INFO로 내렸다가 되돌린다.
+    """
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Collect(level=logging.INFO)
+    logger = logging.getLogger("lede.embedding.ollama")
+    previous = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    yield records
+    logger.removeHandler(handler)
+    logger.setLevel(previous)
+
+
+async def test_ollama_embed_logs_one_usage_line_with_count_model_and_latency(embedding_log):
+    body = {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "prompt_eval_count": 37}
+    await _embed(lambda request: httpx.Response(200, json=body), ["가", "나"], model="bge-x")
+
+    [record] = [r for r in embedding_log if getattr(r, "event", "") == "embedding_usage"]
+    assert (record.provider, record.model, record.count) == ("ollama", "bge-x", 2)
+    assert record.input_tokens == 37  # 서버가 알려 준 값 그대로
+    assert isinstance(record.latency_ms, int) and record.latency_ms >= 0
+    # 요약 본문은 싣지 않는다
+    assert "가" not in json.dumps(record.__dict__, default=str, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("extra", [{}, {"prompt_eval_count": "many"}, {"prompt_eval_count": True}])
+async def test_ollama_embed_usage_tokens_are_null_when_the_server_does_not_report_them(
+    extra, embedding_log
+):
+    body = {"embeddings": [[0.1, 0.2]], **extra}
+    vectors = await _embed(lambda request: httpx.Response(200, json=body), ["가"])
+
+    assert vectors == [[0.1, 0.2]]  # 사용량 필드 때문에 벡터를 버리지 않는다
+    [record] = [r for r in embedding_log if getattr(r, "event", "") == "embedding_usage"]
+    assert record.input_tokens is None
+
+
+async def test_ollama_embed_failure_logs_no_usage_line(embedding_log):
+    # 실패는 호출부(임베딩 파이프라인의 embedding_batch_failed)가 남긴다 — 두 줄이 되지 않게
+    with pytest.raises(EmbeddingError):
+        await _embed(lambda request: httpx.Response(500), ["가"])
+    assert not [r for r in embedding_log if getattr(r, "event", "") == "embedding_usage"]

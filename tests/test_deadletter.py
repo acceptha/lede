@@ -31,6 +31,7 @@ class FakeDeadLetterRepo:
 
     async def record(self, *, job_type, content_id, error):
         self._rows.append(_Row(job_type, content_id, error, 1))
+        return 1  # 기록 뒤의 attempts (Protocol 계약)
 
     async def list(self):
         return self._rows

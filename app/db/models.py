@@ -97,6 +97,11 @@ class Summary(Base):
     reading_time: Mapped[int | None] = mapped_column(Integer)
     # 의미 임베딩 (V3 벡터 방향). NULL이면 embed_pending 대상. pgvector 코사인 거리로 검색
     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM))
+    # 요약한 시각. 관측은 로그와 테이블로 한다(runs 테이블 없음) — 이 컬럼이 없으면 "이 글이
+    # 언제 요약됐는가", "어제 실행이 몇 건을 요약했는가"를 테이블만으로는 답할 수 없다.
+    # server_default: add_if_absent(INSERT ... ON CONFLICT)가 값을 주지 않아도 DB가 채운다.
+    # 요약은 건별 커밋이라 DB의 now()(트랜잭션 시작 시각)가 곧 그 글을 저장한 시각이다.
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     content: Mapped[Content] = relationship(back_populates="summary")
 

@@ -134,3 +134,16 @@ def test_database_error_is_logged_without_the_statement(use_session) -> None:
     error_text = records[0].error  # type: ignore[attr-defined]
     assert error_text == "Exception: connection reset"  # 드라이버의 원래 오류만
     assert "secret_column" not in error_text  # SQLAlchemy가 덧붙이는 SQL은 빠진다
+
+
+def test_importing_the_app_puts_uvicorn_logs_on_the_json_handler() -> None:
+    # uvicorn은 자기 로깅 설정을 적용한 뒤에 app.main을 import한다. import 시점의
+    # setup_logging이 그 핸들러를 대신해야 uvicorn의 줄(기동·접근 로그·처리되지 않은 예외)이
+    # lede.* 로그와 같은 JSON 모양으로, 한 번만 나온다.
+    uvicorn_logger = logging.getLogger("uvicorn")
+    # pytest(9.1+)는 propagate가 꺼진 로거에 자기 캡처 핸들러를 직접 붙인다 — 그것은 뺀다
+    ours = [h for h in uvicorn_logger.handlers if not type(h).__module__.startswith("_pytest")]
+    assert [getattr(h, "_lede_json", False) for h in ours] == [True]
+    assert uvicorn_logger.propagate is False
+    access = logging.getLogger("uvicorn.access")
+    assert access.handlers == [] and access.propagate is True  # 'uvicorn'의 핸들러 하나로

@@ -206,8 +206,8 @@ async def test_summarize_returns_validated_tool_input():
             _tool_use({"summary_lines": ["첫째", "둘째", "셋째"], "keywords": ["docker"]}),
         )
     )
-    assert result.summary_lines == ["첫째", "둘째", "셋째"]
-    assert result.keywords == ["docker"]
+    assert result.summary.summary_lines == ["첫째", "둘째", "셋째"]
+    assert result.summary.keywords == ["docker"]
 
 
 async def test_summarize_forces_the_summary_tool():
@@ -382,3 +382,56 @@ def test_empty_api_key_counts_as_missing(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     with pytest.raises(LLMConfigError):
         AnthropicProvider()
+
+
+# --- 사용량 (LLMUsage) ---------------------------------------------------------
+# 두 공급자의 이름이 같은지는 tests/test_summarize.py가 본다. 여기는 Anthropic만의 사정.
+
+
+async def test_usage_reads_cache_creation_tokens():
+    message = _message(_tool_use({"summary_lines": ["가"], "keywords": ["docker"]}))
+    message.usage = SimpleNamespace(
+        input_tokens=100,
+        output_tokens=20,
+        cache_read_input_tokens=4096,
+        cache_creation_input_tokens=512,
+    )
+    usage = (await _summarize(message)).usage
+    # 캐시에 쓴 분량은 단가가 다르다(쓰기는 입력보다 비싸고 읽기는 싸다) → 따로 센다.
+    # input_tokens에 더하지 않는다.
+    assert (usage.input_tokens, usage.cache_read_tokens, usage.cache_creation_tokens) == (
+        100,
+        4096,
+        512,
+    )
+
+
+async def test_usage_without_cache_fields_counts_them_as_zero():
+    # _message()의 usage에는 cache_creation_input_tokens가 없다(오래된 SDK 응답 모양).
+    # 이 공급자에는 캐시가 있으므로 "없다(None)"가 아니라 0이다.
+    usage = (
+        await _summarize(_message(_tool_use({"summary_lines": ["가"], "keywords": ["k"]})))
+    ).usage
+    assert (usage.cache_read_tokens, usage.cache_creation_tokens) == (0, 0)
+
+
+async def test_failed_request_carries_latency_but_no_tokens():
+    # 응답이 없으면 토큰은 모른다(0이라고 적지 않는다). 걸린 시간은 잡의 예산을 썼다.
+    with pytest.raises(LLMTransientError) as excinfo:
+        await _summarize(anthropic.APITimeoutError(request=httpx.Request("POST", "https://api")))
+    usage = excinfo.value.usage
+    assert usage is not None and usage.provider == "anthropic"
+    assert (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens) == (None,) * 3
+    assert usage.latency_ms >= 0
+
+
+async def test_missing_tool_use_block_still_reports_spent_tokens():
+    with pytest.raises(LLMError) as excinfo:
+        await _summarize(_message(_text("도구 없이 답함")))
+    assert excinfo.value.usage is not None
+    assert (excinfo.value.usage.input_tokens, excinfo.value.usage.output_tokens) == (100, 20)
+
+
+def test_provider_no_longer_prices_tokens():
+    # 단가를 코드에 두지 않는다 — 공급자가 값을 바꾸면 로그의 금액이 조용히 틀린다.
+    assert not [name for name in vars(provider_module) if "PRICE" in name.upper()]

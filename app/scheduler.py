@@ -112,13 +112,19 @@ async def enqueue_daily_pipeline(
     digest_date = today_in(settings.schedule_timezone, now=now).isoformat()
     job_id = pipeline_job_id(digest_date)
     job = await queue.enqueue_job(PIPELINE_JOB_NAME, digest_date, _job_id=job_id)
-    if job is None:
-        # 같은 날짜의 스케줄 실행이 이미 큐에 있거나 방금 끝났다 (pipeline_job_id 주석)
-        logger.info(
-            "run_pipeline already queued, skipped (job_id=%s, digest_date=%s)", job_id, digest_date
-        )
-    else:
-        logger.info("run_pipeline enqueued (job_id=%s, digest_date=%s)", job_id, digest_date)
+    # 한 이벤트에 enqueued로 구분한다(워커가 다이제스트 잡을 걸 때의 digest.enqueued와 같은
+    # 뜻). job_id는 워커의 실행 문맥에 실리는 값과 같다 — 이 줄에서 그 실행의 줄들로 이어진다.
+    # enqueued=False: 같은 날짜의 스케줄 실행이 이미 큐에 있거나 끝난 지 24시간 안이다
+    # (pipeline_job_id 주석). 재시작 뒤의 따라잡기에서는 평소에 보는 값이다.
+    logger.info(
+        "pipeline_enqueued",
+        extra={
+            "event": "pipeline_enqueued",
+            "job_id": job_id,
+            "digest_date": digest_date,
+            "enqueued": job is not None,
+        },
+    )
     return digest_date
 
 
@@ -135,8 +141,9 @@ async def enqueue_with_retry(
     날짜는 첫 시도 전에 한 번 확정한다(now). 재시도가 자정을 넘겨도 "예정 시각의 날짜"로
     걸려야 한다 — 시도마다 시계를 다시 읽으면 23:59에 시작한 재시도가 다음 날 것을 건다.
 
-    실패는 매번 이 프로젝트의 JSON 로거로 남긴다. APScheduler에 예외를 그대로 올리면
-    APScheduler 자신의 로거가 stderr에 일반 텍스트로 찍어, 로그를 파싱하는 쪽에서 보이지 않는다.
+    실패는 매번 이 프로젝트의 로거로, event와 시도 횟수를 달아 남긴다. APScheduler에 예외를
+    그대로 올리면 APScheduler의 로거가 남기는데(이제 같은 JSON 모양이긴 하다 — setup_logging),
+    그 줄에는 event도, 몇 번째 시도였는지도 없다.
     sleep은 테스트용 주입 — 실제로 기다리지 않고 대기 시간만 기록한다.
     """
     now = now if now is not None else datetime.now(UTC)
@@ -291,10 +298,13 @@ async def main() -> int:
     )
     scheduler.start()
     logger.info(
-        "scheduler started: daily run_pipeline at %02d:%02d %s",
-        settings.schedule_hour,
-        settings.schedule_minute,
-        settings.schedule_timezone,
+        "scheduler_started",
+        extra={
+            "event": "scheduler_started",
+            "scheduled": f"{settings.schedule_hour:02d}:{settings.schedule_minute:02d}",
+            "timezone": settings.schedule_timezone,
+            "catch_up": settings.schedule_catch_up,
+        },
     )
 
     # 따라잡기는 scheduler.start() 뒤에 한다. 먼저 하면 07:59:59에 "아직 예정 시각 전"으로
