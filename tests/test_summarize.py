@@ -4,12 +4,18 @@
 (DESIGN §5 비용 최적화), 키워드를 정규화하는지(DESIGN §5 적용 정책 1)를 검증한다.
 """
 
+from types import SimpleNamespace
+
+import httpx
 import pytest
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
-from app.llm.providers.fake import FakeProvider
+from app.llm.provider import LLMError, LLMProvider, LLMUsage, token_count
+from app.llm.providers.anthropic import AnthropicProvider
+from app.llm.providers.fake import FAKE_LATENCY_MS, FakeProvider
+from app.llm.providers.ollama import OllamaProvider
 from app.llm.schema import LLMSummary
-from app.summarize.pipeline import _is_item_save_error
+from app.summarize.pipeline import SummarizeResult, _is_item_save_error
 from app.summarize.service import summarize_content
 
 
@@ -104,3 +110,170 @@ def test_driver_refusing_to_encode_a_value_is_an_item_error():
     orig.__cause__ = ValueError("'utf-8' codec can't encode character")
     error = InterfaceError("INSERT INTO summaries", {}, orig)
     assert _is_item_save_error(error) is True
+
+
+# --- 사용량: 공급자가 달라도 같은 이름 (DESIGN §5 비용 최적화) -----------------
+# 로그 한 줄의 키가 공급자마다 다르면(예전: input_tokens vs prompt_tokens) "오늘 토큰을
+# 얼마나 썼는가"를 한 가지 질의로 합산할 수 없다. 두 provider를 같은 테스트에 태운다.
+
+_OUTPUT = {"summary_lines": ["첫째", "둘째", "셋째"], "keywords": ["docker"]}
+_BAD_OUTPUT = {"summary_lines": [], "keywords": ["docker"]}  # 요약 줄 0개 → 스키마가 거부
+
+
+class _AnthropicClient:
+    """SDK client 자리 — messages.create()가 준비된 응답을 돌려준다(네트워크 0)."""
+
+    def __init__(self, tool_input: dict) -> None:
+        self.messages = self
+        self._tool_input = tool_input
+
+    async def create(self, **kwargs):
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="tool_use", name="emit_summary", input=self._tool_input)],
+            stop_reason="tool_use",
+            usage=SimpleNamespace(
+                input_tokens=120,
+                output_tokens=40,
+                cache_read_input_tokens=30,
+                cache_creation_input_tokens=5,
+            ),
+        )
+
+
+def _anthropic(tool_input: dict) -> LLMProvider:
+    return AnthropicProvider(model="m", client=_AnthropicClient(tool_input))  # type: ignore[arg-type]
+
+
+def _ollama(tool_input: dict) -> LLMProvider:
+    import json
+
+    body = {
+        "message": {"role": "assistant", "content": json.dumps(tool_input)},
+        "prompt_eval_count": 120,
+        "eval_count": 40,
+        "total_duration": 1_500_000_000,
+    }
+    return OllamaProvider(
+        model="m", transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+    )
+
+
+PROVIDERS = [
+    # (만드는 함수, provider 이름, 캐시 읽기, 캐시 쓰기)
+    pytest.param(_anthropic, "anthropic", 30, 5, id="anthropic"),
+    # Ollama에는 프롬프트 캐시가 없다 → 0이 아니라 None("그 값이 없다")
+    pytest.param(_ollama, "ollama", None, None, id="ollama"),
+]
+
+
+@pytest.mark.parametrize(("build", "name", "cache_read", "cache_creation"), PROVIDERS)
+async def test_providers_report_usage_under_the_same_names(build, name, cache_read, cache_creation):
+    result = await build(_OUTPUT).summarize(title="제목", body="본문")
+
+    usage = result.usage
+    assert (usage.provider, usage.model) == (name, "m")
+    assert (usage.input_tokens, usage.output_tokens) == (120, 40)
+    assert (usage.cache_read_tokens, usage.cache_creation_tokens) == (cache_read, cache_creation)
+    assert isinstance(usage.latency_ms, int) and usage.latency_ms >= 0
+
+
+async def test_log_fields_have_the_same_keys_for_every_provider():
+    fields = [
+        (await build(_OUTPUT).summarize(title="제목", body="본문")).usage.as_log_fields()
+        for build in (_anthropic, _ollama, lambda _: FakeProvider())
+    ]
+    expected = {
+        "provider",
+        "model",
+        "latency_ms",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    }
+    # None인 값도 키는 남는다 — 키 집합이 같아야 공급자를 바꿔도 같은 질의가 돈다
+    assert [set(f) for f in fields] == [expected] * 3
+    # 금액은 싣지 않는다(단가는 설정에 없다) — 예전의 cost_usd가 돌아오면 여기서 걸린다
+    assert not any("cost" in key for f in fields for key in f)
+
+
+@pytest.mark.parametrize(("build", "name", "cache_read", "cache_creation"), PROVIDERS)
+async def test_rejected_output_still_carries_the_tokens_it_cost(
+    build, name, cache_read, cache_creation
+):
+    # 스키마가 거부한 출력도 토큰은 이미 썼다. 예외에 사용량이 없으면 실행 합계가 작게 나온다.
+    with pytest.raises(LLMError) as excinfo:
+        await build(_BAD_OUTPUT).summarize(title="제목", body="본문")
+
+    usage = excinfo.value.usage
+    assert usage is not None
+    assert (usage.provider, usage.input_tokens, usage.output_tokens) == (name, 120, 40)
+
+
+async def test_fake_provider_usage_is_deterministic_and_derived_from_input():
+    provider = FakeProvider(LLMSummary(summary_lines=["가나", "다"], keywords=["k"]))
+    first = await provider.summarize(title="제목", body="본문 내용")
+    second = await provider.summarize(title="제목", body="본문 내용")
+
+    assert first.usage == second.usage  # 시계를 재지 않는다 → 합계를 정확한 숫자로 검증 가능
+    assert first.usage == LLMUsage(
+        provider="fake",
+        model="fake",
+        latency_ms=FAKE_LATENCY_MS,
+        input_tokens=len("제목") + len("본문 내용"),
+        output_tokens=len("가나") + len("다"),
+        cache_read_tokens=0,
+        cache_creation_tokens=0,
+    )
+
+
+async def test_summarize_content_passes_usage_through():
+    provider = FakeProvider(LLMSummary(summary_lines=["x"], keywords=["k"]))
+    data = await summarize_content(
+        title="t", body="<p>body</p>", provider=provider, chars_per_min=500
+    )
+    # 사용량은 실제로 보낸 입력(HTML 제거 뒤) 기준이다
+    assert data.usage.input_tokens == len("t") + len("body")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(120, 120), (0, 0), (12.0, 12), (None, None), ("120", None), (True, None), ([], None)],
+)
+def test_token_count_accepts_numbers_only(value, expected):
+    assert token_count(value) == expected
+
+
+def test_result_adds_usage_and_counts_calls_without_usage():
+    result = SummarizeResult()
+    result.add_usage(LLMUsage("anthropic", "m", 100, 10, 2, 3, 4))
+    result.add_usage(LLMUsage("ollama", "m", 50, 7, 1))  # 캐시 None → 0으로 더한다
+    result.add_usage(LLMUsage("ollama", "m", 60_000))  # 타임아웃: 토큰 없음, 시간만
+    result.add_usage(None)  # 사용량을 싣지 않은 실패 — 호출 횟수에는 든다
+
+    assert {
+        key: result.as_dict()[key]
+        for key in (
+            "llm_calls",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_creation_tokens",
+            "llm_latency_ms",
+        )
+    } == {
+        "llm_calls": 4,
+        "input_tokens": 17,
+        "output_tokens": 3,
+        "cache_read_tokens": 3,
+        "cache_creation_tokens": 4,
+        "llm_latency_ms": 60_150,
+    }
+
+
+def test_usage_totals_do_not_take_part_in_result_equality():
+    # 지연은 실행마다 다르다. ==는 "처리 결과가 같은가"만 본다 — 사용량은 필드로 확인한다.
+    measured = SummarizeResult(summarized=1)
+    measured.add_usage(LLMUsage("ollama", "m", 1234, 10, 5))
+    assert measured == SummarizeResult(summarized=1)
+    assert measured != SummarizeResult(summarized=2)

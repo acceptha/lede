@@ -6,9 +6,17 @@
 배치를 건너뛴다(격리). 다른 예외가 새면 임베딩 단계가 통째로 죽고 뒤의 다이제스트까지
 멈춘다. LLM 쪽과 달리 일시/영구를 나누지 않는 이유: 실패한 배치는 dead-letter 없이
 embedding이 NULL로 남아 다음 실행이 다시 집으므로(자가 치유), 나눠도 처리가 같다.
+
+성공한 호출마다 `embedding_usage` 한 줄을 남긴다(건수·모델·지연, 서버가 알려 주면 토큰).
+LLM 쪽은 사용량을 값으로 돌려주고 파이프라인이 로그를 남기지만, 여기서는 provider가 직접
+남긴다: embed()의 반환형(벡터 목록)은 점수 전략(app/scoring/strategy.py)도 함께 쓰는
+계약이라 바꾸지 않았고, 모델 이름을 아는 곳은 이 파일뿐이다. 덕분에 임베딩 파이프라인의
+배치와 다이제스트의 관심사 임베딩 호출이 같은 줄로 남는다. 실패한 호출은 호출부가 남긴다
+(임베딩 파이프라인의 embedding_batch_failed).
 """
 
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -73,6 +81,7 @@ class OllamaEmbeddingProvider:
         if not texts:
             raise EmbeddingError("ollama embed: 빈 입력")
         payload = {"model": self._model, "input": texts}
+        started = time.perf_counter()
         try:
             resp = await self._client.post("/api/embed", json=payload)
             resp.raise_for_status()
@@ -84,7 +93,26 @@ class OllamaEmbeddingProvider:
             data = resp.json()
         except ValueError as exc:
             raise EmbeddingError(f"ollama embed returned non-JSON body: {exc}") from exc
-        return _parse_embeddings(data, len(texts))
+        embeddings = _parse_embeddings(data, len(texts))
+        # 파싱을 통과했으므로 data는 dict다. 토큰 수는 /api/embed가 prompt_eval_count로
+        # 알려 줄 때만 숫자이고, 없거나 이상하면 null — 사용량 때문에 벡터를 버리지 않는다.
+        tokens = data.get("prompt_eval_count")
+        logger.info(
+            "embedding_usage",
+            extra={
+                "event": "embedding_usage",
+                "provider": "ollama",
+                "model": self._model,
+                "count": len(texts),
+                "input_tokens": (
+                    int(tokens)
+                    if isinstance(tokens, int | float) and not isinstance(tokens, bool)
+                    else None
+                ),
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+            },
+        )
+        return embeddings
 
     async def aclose(self) -> None:
         """워커 종료 시 HTTP 커넥션을 닫는다."""

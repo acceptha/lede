@@ -163,8 +163,8 @@ async def _raises_permanent(handler: Handler) -> None:
 
 async def test_summarize_success_returns_summary():
     result = await _summarize(lambda request: httpx.Response(200, json=_OK_BODY))
-    assert result.summary_lines == ["첫째", "둘째", "셋째"]
-    assert result.keywords == ["docker"]
+    assert result.summary.summary_lines == ["첫째", "둘째", "셋째"]
+    assert result.summary.keywords == ["docker"]
 
 
 async def test_summarize_sends_title_body_and_schema():
@@ -294,10 +294,12 @@ async def test_factory_builds_ollama_provider_with_valid_settings():
 
 
 async def test_summarize_tolerates_odd_usage_fields():
-    # 사용량 필드는 로깅용일 뿐이다 — 모양이 이상해도 멀쩡한 요약을 버리지 않는다
-    body = {**_OK_BODY, "total_duration": "1.5s", "eval_count": None}
+    # 사용량 필드는 관측용일 뿐이다 — 모양이 이상해도 멀쩡한 요약을 버리지 않는다.
+    # 읽을 수 없는 값은 0이 아니라 None이다("0토큰을 썼다"는 거짓 숫자를 합계에 넣지 않는다).
+    body = {**_OK_BODY, "prompt_eval_count": "many", "eval_count": None}
     result = await _summarize(lambda request: httpx.Response(200, json=body))
-    assert result.keywords == ["docker"]
+    assert result.summary.keywords == ["docker"]
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (None, None)
 
 
 # --- 요청 옵션: 실제로 서버에 보내는 payload로 확인 -----------------------------
@@ -353,3 +355,32 @@ async def test_timeout_argument_sets_read_not_connect():
     timeout = await _sent_timeout(timeout=30.0)
     assert timeout["connect"] == 5.0
     assert timeout["read"] == 30.0
+
+
+# --- 사용량 (LLMUsage) ---------------------------------------------------------
+# 두 공급자의 이름이 같은지는 tests/test_summarize.py가 본다. 여기는 Ollama만의 사정.
+
+
+async def test_usage_maps_ollama_counters_and_measures_wall_clock_latency():
+    usage = (await _summarize(lambda request: httpx.Response(200, json=_OK_BODY))).usage
+    assert (usage.provider, usage.input_tokens, usage.output_tokens) == ("ollama", 120, 40)
+    # 지연은 서버의 total_duration(1.5초)이 아니라 여기서 잰 시간이다 — MockTransport는
+    # 즉시 답하므로 1.5초일 수 없다. Anthropic과 같은 정의여야 숫자를 나란히 놓을 수 있다.
+    assert 0 <= usage.latency_ms < 1500
+
+
+@pytest.mark.parametrize("status", [404, 429, 500])
+async def test_failed_request_carries_latency_but_no_tokens(status):
+    with pytest.raises(LLMError) as excinfo:
+        await _summarize(lambda request: httpx.Response(status, json={"error": "x"}))
+    usage = excinfo.value.usage
+    assert usage is not None and usage.provider == "ollama"
+    assert (usage.input_tokens, usage.output_tokens) == (None, None)
+
+
+async def test_rejected_output_reports_the_tokens_the_model_spent():
+    body = {**_OK_BODY, "message": {"content": '{"summary_lines": [], "keywords": ["k"]}'}}
+    with pytest.raises(LLMError) as excinfo:
+        await _summarize(lambda request: httpx.Response(200, json=body))
+    assert excinfo.value.usage is not None
+    assert (excinfo.value.usage.input_tokens, excinfo.value.usage.output_tokens) == (120, 40)

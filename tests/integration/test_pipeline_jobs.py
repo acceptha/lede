@@ -36,7 +36,15 @@ from app.email.senders.fake import FakeEmailSender
 from app.embedding.pipeline import EmbedResult, embed_pending_summaries
 from app.embedding.provider import EmbeddingError
 from app.embedding.providers.fake import FakeEmbeddingProvider
-from app.llm.provider import LLMConfigError, LLMError, LLMRateLimitError, LLMTransientError
+from app.llm.provider import (
+    LLMConfigError,
+    LLMError,
+    LLMRateLimitError,
+    LLMResult,
+    LLMTransientError,
+    LLMUsage,
+)
+from app.llm.providers.fake import FAKE_LATENCY_MS, fake_usage
 from app.llm.providers.ollama import OllamaProvider
 from app.llm.schema import LLMSummary
 from app.summarize.pipeline import (
@@ -163,12 +171,17 @@ class ScriptedProvider:
         self._script = list(script)
         self.call_count = 0
 
-    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+    async def summarize(self, *, title: str, body: str) -> LLMResult:
         self.call_count += 1
         step = self._script.pop(0) if self._script else "ok"
         if isinstance(step, BaseException):
             raise step
-        return LLMSummary(summary_lines=[f"{title} 요약"], keywords=["k"])
+        return _result(LLMSummary(summary_lines=[f"{title} 요약"], keywords=["k"]), title, body)
+
+
+def _result(summary: LLMSummary, title: str, body: str) -> LLMResult:
+    """요약 + FakeProvider와 같은 결정론적 사용량(글자 수 기반)."""
+    return LLMResult(summary=summary, usage=fake_usage(title=title, body=body, summary=summary))
 
 
 class FailingSender:
@@ -557,7 +570,7 @@ class GatedProvider(ScriptedProvider):
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+    async def summarize(self, *, title: str, body: str) -> LLMResult:
         self.started.set()
         await self.release.wait()
         return await super().summarize(title=title, body=body)
@@ -2018,11 +2031,13 @@ async def test_nul_in_llm_output_is_stored_cleanly(db_session, verify_session):
 class UnstorableFirst(ScriptedProvider):
     """첫 호출만 스키마 검증을 건너뛴 출력(NUL 포함)을 낸다 — "스키마가 놓친 저장 불가 값"."""
 
-    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+    async def summarize(self, *, title: str, body: str) -> LLMResult:
         self.call_count += 1
         if self.call_count == 1:
-            return LLMSummary.model_construct(summary_lines=["a\x00b"], keywords=["k"])
-        return LLMSummary(summary_lines=[f"{title} 요약"], keywords=["k"])
+            return _result(
+                LLMSummary.model_construct(summary_lines=["a\x00b"], keywords=["k"]), title, body
+            )
+        return _result(LLMSummary(summary_lines=[f"{title} 요약"], keywords=["k"]), title, body)
 
 
 async def test_save_error_dead_letters_that_item_and_the_rest_are_summarized(
@@ -2089,7 +2104,7 @@ class LockKiller(ScriptedProvider):
         self._kill_on_call = kill_on_call
         self.killed = 0
 
-    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+    async def summarize(self, *, title: str, body: str) -> LLMResult:
         if self.call_count + 1 == self._kill_on_call:
             pids = await self._session.scalars(
                 text(
@@ -2151,3 +2166,218 @@ async def test_cancellation_is_not_swallowed_when_the_lock_connection_is_gone(
     with pytest.raises(asyncio.CancelledError):
         await _summarize(db_session, provider)
     await db_session.rollback()
+
+
+# --- 관측: 사용량 합계·호출별 로그, park 표시, 임베딩 호출 수 --------------------
+
+
+@pytest.fixture
+def lede_info_log():
+    """lede.* 로거의 INFO 이상 레코드를 모은다 (lede_log는 WARNING 이상만 받는다).
+
+    호출별 사용량(`llm_usage`)은 INFO다. 앱을 띄우지 않은 테스트 실행에서는 'lede' 로거의
+    수준이 정해져 있지 않아 INFO가 버려지므로, 여기서 INFO로 내렸다가 되돌린다.
+    """
+    log = _LedeLog()
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            log.records.append(record)
+
+    handler = _Collect(level=logging.INFO)
+    logger = logging.getLogger("lede")
+    previous = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    yield log
+    logger.removeHandler(handler)
+    logger.setLevel(previous)
+
+
+def _spent(tokens_in: int, tokens_out: int, *, latency_ms: int = 11) -> LLMUsage:
+    return LLMUsage(
+        provider="fake",
+        model="fake",
+        latency_ms=latency_ms,
+        input_tokens=tokens_in,
+        output_tokens=tokens_out,
+        cache_read_tokens=3,
+        cache_creation_tokens=2,
+    )
+
+
+def _with_usage(error: LLMError, usage: LLMUsage) -> LLMError:
+    error.usage = usage
+    return error
+
+
+async def test_run_totals_include_failed_calls_and_each_call_logs_its_content_id(
+    db_session, lede_info_log
+):
+    """실행 합계 = 성공한 호출 + 실패한 호출. 호출마다 content_id가 붙은 줄이 남는다.
+
+    "오늘 실행이 토큰을 얼마나 썼는가"를 단계 결과 한 줄에서 읽으려는 것이다. 잘못된 출력은
+    토큰을 다 쓰고 난 실패라, 성공한 호출만 더하면 합계가 실제보다 작다.
+    """
+    ids = await _seed_contents(db_session, 4)  # 제목i / 본문i — 각 3글자
+    provider = ScriptedProvider(
+        [
+            "ok",
+            # 출력이 스키마에 안 맞음: 토큰은 썼다 → dead-letter
+            _with_usage(LLMError("invalid structured output: x"), _spent(100, 40)),
+            # 타임아웃: 토큰은 모르고 시간만 썼다 → 미룸
+            _with_usage(
+                LLMTransientError("ReadTimeout"),
+                LLMUsage(provider="fake", model="fake", latency_ms=60_000),
+            ),
+            "ok",
+        ]
+    )
+
+    result = await _summarize(db_session, provider)
+
+    assert result == SummarizeResult(summarized=2, failed=1, deferred=1)
+    ok_in, ok_out = len("제목0") + len("본문0"), len("제목0 요약")  # 성공한 호출 하나의 값
+    assert result.llm_calls == 4  # 실패한 두 번도 호출이다
+    assert result.input_tokens == 2 * ok_in + 100
+    assert result.output_tokens == 2 * ok_out + 40
+    assert (result.cache_read_tokens, result.cache_creation_tokens) == (3, 2)
+    assert result.llm_latency_ms == 2 * FAKE_LATENCY_MS + 11 + 60_000
+    # 잡이 로그·Arq 결과로 내보내는 모양에도 합계가 실린다
+    assert result.as_dict()["input_tokens"] == result.input_tokens
+    assert result.as_dict()["llm_calls"] == 4
+
+    lines = _events(lede_info_log, "llm_usage")
+    assert [(r.content_id, r.ok) for r in lines] == [
+        (ids[0], True),
+        (ids[1], False),
+        (ids[2], False),
+        (ids[3], True),
+    ]
+    assert all(r.levelno == logging.INFO for r in lines)
+    assert (lines[1].input_tokens, lines[1].output_tokens) == (100, 40)
+    # 타임아웃 줄: 토큰은 0이 아니라 null, 지연만 있다
+    assert (lines[2].input_tokens, lines[2].latency_ms) == (None, 60_000)
+    # 줄마다 같은 이름 — 합계는 줄들을 더한 값과 같다
+    assert sum(r.input_tokens or 0 for r in lines) == result.input_tokens
+    assert sum(r.latency_ms for r in lines) == result.llm_latency_ms
+
+
+async def test_error_without_usage_counts_the_call_but_logs_no_usage_line(
+    db_session, lede_info_log
+):
+    # 사용량을 싣지 않은 예외(provider가 모르는 경우)도 호출 횟수에는 든다. 적을 숫자가
+    # 없으므로 llm_usage 줄은 없고, 실패 자체는 summarize_dead_lettered가 알린다.
+    await _seed_contents(db_session, 1)
+
+    result = await _summarize(db_session, ScriptedProvider([LLMError("bad")]))
+
+    assert (result.llm_calls, result.input_tokens, result.llm_latency_ms) == (1, 0, 0)
+    assert _events(lede_info_log, "llm_usage") == []
+    assert len(_events(lede_info_log, "summarize_dead_lettered")) == 1
+
+
+async def test_usage_is_counted_even_when_saving_the_summary_fails(db_session, lede_info_log):
+    # 저장이 거부돼도 LLM은 이미 불렀다 — 합계에서 빠지면 안 된다
+    await _seed_contents(db_session, 1)
+
+    result = await _summarize(db_session, UnstorableFirst([]))
+
+    assert (result.summarized, result.failed, result.llm_calls) == (0, 1, 1)
+    assert result.input_tokens == len("제목0") + len("본문0")
+    [line] = _events(lede_info_log, "llm_usage")
+    assert line.ok is True  # 호출은 성공했다. 실패한 것은 저장이다(stage=save)
+    [dead] = _events(lede_info_log, "summarize_dead_lettered")
+    assert (dead.stage, dead.attempts, dead.parked) == ("save", 1, False)
+
+
+async def test_skipped_or_empty_run_reports_zero_usage(db_session):
+    result = await _summarize(db_session, ScriptedProvider([]))  # 대기 글 없음
+    assert (result.llm_calls, result.input_tokens, result.llm_latency_ms) == (0, 0, 0)
+
+
+async def test_dead_letter_log_marks_the_failure_that_parks_the_content(
+    db_session, verify_session, lede_log
+):
+    """세 번째 실패(임계)의 경고에만 parked=True가 붙는다.
+
+    park는 "이 글은 사람이 풀기 전까지 다시 시도되지 않는다"는 사건이다. 앞의 두 번(다음
+    실행이 다시 시도한다)과 같은 줄로 남으면 로그에서 골라낼 수 없다.
+    """
+    ids = await _seed_contents(db_session, 1)
+    for run in range(3):
+        await _summarize(
+            db_session, ScriptedProvider([LLMError("bad output")]), now=NOW + NEXT_RUN * run
+        )
+
+    records = _events(lede_log, "summarize_dead_lettered")
+    assert [(r.content_id, r.attempts, r.parked) for r in records] == [
+        (ids[0], 1, False),
+        (ids[0], 2, False),
+        (ids[0], 3, True),
+    ]
+    assert all(r.stage == "llm" and r.error == "bad output" for r in records)
+    # 로그의 attempts는 DB에 실제로 적힌 값이다(upsert의 RETURNING)
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 3)]
+
+    # park된 뒤의 실행은 그 글을 부르지 않으므로 줄도 더 생기지 않는다
+    await _summarize(db_session, ScriptedProvider([]), now=NOW + NEXT_RUN * 3)
+    assert len(_events(lede_log, "summarize_dead_lettered")) == 3
+
+
+async def test_park_threshold_comes_from_the_setting(db_session, lede_log):
+    await _seed_contents(db_session, 1)
+    await _summarize(db_session, ScriptedProvider([LLMError("bad")]), deadletter_max_attempts=1)
+
+    [record] = _events(lede_log, "summarize_dead_lettered")
+    assert (record.attempts, record.parked) == (1, True)
+
+
+async def test_dead_letter_record_returns_attempts_after_the_upsert(db_session):
+    ids = await _seed_contents(db_session, 2)
+    dead_letters = SqlDeadLetterRepository(db_session)
+
+    first = await dead_letters.record(job_type="summarize", content_id=ids[0], error="e1")
+    second = await dead_letters.record(job_type="summarize", content_id=ids[0], error="e2")
+    other = await dead_letters.record(job_type="summarize", content_id=ids[1], error="e")
+
+    assert (first, second, other) == (1, 2, 1)  # 대상마다 따로 센다
+
+
+async def test_embed_result_counts_provider_calls_and_latency_including_failures(db_session):
+    for i in range(3):
+        await _seed_summarized(db_session, keywords=["k"], key=f"calls{i}", published_at=NOW)
+    await db_session.commit()
+
+    class FirstBatchDown(FakeEmbeddingProvider):
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            if self.call_count == 0:
+                self.call_count += 1
+                raise EmbeddingError("timeout")
+            return await super().embed(texts)
+
+    result = await _embed(db_session, FirstBatchDown(dim=EMBEDDING_DIM), batch_size=1)
+
+    assert result == EmbedResult(embedded=2, failed_batches=1)
+    assert result.embed_calls == 3  # 실패한 배치도 호출이다 (타임아웃이 시간을 쓴다)
+    assert isinstance(result.embed_latency_ms, int) and result.embed_latency_ms >= 0
+    assert result.as_dict() == {
+        "embedded": 2,
+        "failed_batches": 1,
+        "embed_calls": 3,
+        "embed_latency_ms": result.embed_latency_ms,
+    }
+
+
+async def test_failed_embedding_batch_log_carries_its_latency(db_session, lede_log):
+    await _seed_summarized(db_session, keywords=["k"], key="lat", published_at=NOW)
+    await db_session.commit()
+
+    class Down:
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            raise EmbeddingError("ReadTimeout")
+
+    await _embed(db_session, Down())
+
+    [record] = _events(lede_log, "embedding_batch_failed")
+    assert isinstance(record.latency_ms, int) and record.latency_ms >= 0

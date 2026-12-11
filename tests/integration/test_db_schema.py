@@ -6,13 +6,14 @@ ORM을 거치지 않는 경로(직접 INSERT, 다른 도구)도 막히는지 보
 거부하는지(IntegrityError)로 확인한다.
 """
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.db.models import Content, Digest, DigestItem, Source, User
+from app.summarize.repository import SummaryRepository
 
 pytestmark = pytest.mark.integration
 
@@ -112,3 +113,69 @@ async def test_indexes_match_query_patterns(db_session):
     # 복합 UNIQUE의 첫 컬럼과 겹치던 인덱스는 없어야 한다 (쓰기 비용만 든다)
     assert "ix_user_interests_keyword" not in indexes
     assert "ix_dead_letters_job_type" not in indexes
+
+
+# --- summaries.created_at (마이그레이션 0007) -----------------------------------
+# 관측은 로그와 테이블로 한다. "이 글이 언제 요약됐는가"를 테이블이 답하려면 이 컬럼이
+# 값을 주지 않는 INSERT에서도 채워져야 하고, 비어 있을 수 없어야 한다.
+
+
+async def test_summary_created_at_is_filled_by_the_database(db_session):
+    _, content_id = await _digest_and_content(db_session)
+    before = datetime.now(UTC) - timedelta(minutes=1)
+
+    # ORM을 거치지 않는 INSERT — 컬럼을 언급하지 않아도 DB 기본값이 채운다
+    await db_session.execute(
+        text(
+            "INSERT INTO summaries (content_id, summary, keywords, reading_time) "
+            "VALUES (:cid, '요약', '[]'::jsonb, 1)"
+        ),
+        {"cid": content_id},
+    )
+    created_at = await db_session.scalar(
+        text("SELECT created_at FROM summaries WHERE content_id = :cid"), {"cid": content_id}
+    )
+
+    assert created_at is not None
+    assert created_at.tzinfo is not None  # timestamptz
+    assert before < created_at < datetime.now(UTC) + timedelta(minutes=1)
+
+
+async def test_pipeline_insert_path_fills_summary_created_at(db_session):
+    # 요약 파이프라인이 실제로 쓰는 경로(INSERT ... ON CONFLICT DO NOTHING)는 값을 주지 않는다
+    _, content_id = await _digest_and_content(db_session)
+    inserted = await SummaryRepository(db_session).add_if_absent(
+        content_id=content_id, summary="요약", keywords=["k"], reading_time=1
+    )
+    assert inserted is True
+    assert (
+        await db_session.scalar(
+            text("SELECT created_at FROM summaries WHERE content_id = :cid"), {"cid": content_id}
+        )
+        is not None
+    )
+
+
+async def test_summary_created_at_cannot_be_null(db_session):
+    _, content_id = await _digest_and_content(db_session)
+    with pytest.raises(IntegrityError) as exc:
+        await db_session.execute(
+            text(
+                "INSERT INTO summaries (content_id, summary, keywords, created_at) "
+                "VALUES (:cid, '요약', '[]'::jsonb, NULL)"
+            ),
+            {"cid": content_id},
+        )
+    assert "created_at" in str(exc.value)
+
+
+async def test_summary_created_at_column_is_timestamptz_with_now_default(db_session):
+    row = (
+        await db_session.execute(
+            text(
+                "SELECT data_type, is_nullable, column_default FROM information_schema.columns "
+                "WHERE table_name = 'summaries' AND column_name = 'created_at'"
+            )
+        )
+    ).one()
+    assert tuple(row) == ("timestamp with time zone", "NO", "now()")

@@ -10,19 +10,27 @@
   400·413·422와 잘못된 출력(JSON이 아닌 본문·엉뚱한 모양 포함) → LLMError(이 글의 문제)
 - 어떤 응답이 와도 LLMError 계열만 밖으로 나간다 — 파이프라인은 그 계열만 잡으므로,
   다른 예외가 새면 글 한 건이 배치 전체를 멈춘다(실패 격리 위반)
-- usage(토큰)·소요 시간을 구조화 로깅 (cost=0)
+- usage(토큰·지연)를 LLMUsage로 돌려준다 — 필드 이름은 Anthropic과 같다(app/llm/provider.py).
+  로그와 실행 합계는 파이프라인이 낸다. 프롬프트 캐시가 없어 cache_* 는 None이다
 """
 
-import logging
+import time
 from typing import Any
 
 import httpx
 from pydantic import ValidationError
 
-from app.llm.provider import LLMError, LLMTransientError, classify_status
+from app.llm.provider import (
+    LLMError,
+    LLMResult,
+    LLMTransientError,
+    LLMUsage,
+    classify_status,
+    token_count,
+)
 from app.llm.schema import LLMSummary
 
-logger = logging.getLogger("lede.llm.ollama")
+PROVIDER_NAME = "ollama"
 
 # LLMSummary 구조화 출력 스키마 (Ollama structured outputs)
 _FORMAT: dict[str, Any] = {
@@ -105,11 +113,6 @@ def _body_excerpt(response: httpx.Response, limit: int = 200) -> str:
         return ""
 
 
-def _ns_to_ms(value: Any) -> int:
-    """total_duration(나노초) → 밀리초. 숫자가 아니면 0 — 로깅 때문에 요약을 버리지 않는다."""
-    return int(value) // 1_000_000 if isinstance(value, int | float) else 0
-
-
 class OllamaProvider:
     def __init__(
         self,
@@ -135,7 +138,7 @@ class OllamaProvider:
             transport=transport,
         )
 
-    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+    async def summarize(self, *, title: str, body: str) -> LLMResult:
         payload = {
             "model": self._model,
             "stream": False,
@@ -149,11 +152,16 @@ class OllamaProvider:
                 {"role": "user", "content": f"제목: {title}\n\n본문:\n{body}"},
             ],
         }
+        started = time.perf_counter()
         try:
             resp = await self._client.post("/api/chat", json=payload)
             resp.raise_for_status()
         except httpx.HTTPError as exc:
-            raise _to_llm_error(exc) from exc
+            error = _to_llm_error(exc)
+            # 응답 본문이 없으니 토큰은 모른다. 걸린 시간만 싣는다(타임아웃 120초가 어디에
+            # 쓰였는지가 실행 합계에 남는다).
+            error.usage = self._usage(started)
+            raise error from exc
 
         # 200인데 본문이 JSON이 아닌 경우(잘린 응답, 프록시의 HTML 오류 페이지 등).
         # JSONDecodeError·UnicodeDecodeError는 둘 다 ValueError의 하위 클래스이고
@@ -162,27 +170,35 @@ class OllamaProvider:
         try:
             data = resp.json()
         except ValueError as exc:
-            raise LLMError(f"ollama returned non-JSON body: {exc}") from exc
+            error = LLMError(f"ollama returned non-JSON body: {exc}")
+            error.usage = self._usage(started)
+            raise error from exc
 
-        summary = _parse_response(data)
-        # 파싱을 통과했으므로 data는 dict다 — 로깅이 모양 때문에 터질 일이 없다.
-        self._log_usage(data)
-        return summary
+        # 모델은 이미 돌았다 — 출력이 스키마에 안 맞아 버려지는 호출도 같은 토큰·시간을 썼다.
+        usage = self._usage(started, data)
+        try:
+            summary = _parse_response(data)
+        except LLMError as exc:
+            exc.usage = usage
+            raise
+        return LLMResult(summary=summary, usage=usage)
 
     async def aclose(self) -> None:
         """워커 종료 시 HTTP 커넥션을 닫는다."""
         await self._client.aclose()
 
-    def _log_usage(self, data: dict[str, Any]) -> None:
-        logger.info(
-            "llm_usage",
-            extra={
-                "event": "llm_usage",
-                "provider": "ollama",
-                "model": self._model,
-                "prompt_tokens": data.get("prompt_eval_count"),
-                "eval_tokens": data.get("eval_count"),
-                "total_ms": _ns_to_ms(data.get("total_duration")),
-                "cost_usd": 0,  # 로컬 실행
-            },
+    def _usage(self, started: float, data: Any = None) -> LLMUsage:
+        """/api/chat 응답 → 공통 이름(LLMUsage). data는 무엇이든 올 수 있다(dict가 아니면
+        토큰은 None). prompt_eval_count → input_tokens, eval_count → output_tokens.
+
+        지연은 서버의 total_duration이 아니라 여기서 잰 벽시계 시간이다 — Anthropic과 같은
+        정의여야 두 공급자의 숫자를 나란히 놓을 수 있다.
+        """
+        counts = data if isinstance(data, dict) else {}
+        return LLMUsage(
+            provider=PROVIDER_NAME,
+            model=self._model,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            input_tokens=token_count(counts.get("prompt_eval_count")),
+            output_tokens=token_count(counts.get("eval_count")),
         )

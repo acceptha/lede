@@ -8,13 +8,13 @@
 실행 (키는 SDK가 env에서 읽음 — 출력하지 않는다):
     LLM_PROVIDER=anthropic uv run python scripts/measure_anthropic.py [feed_url] [n]
 
-출력: provider가 남기는 `llm_usage` JSON 로그 + 건별 토큰·지연 표(markdown).
+출력: 건별 토큰·지연 표(markdown). 사용량은 요약 결과(`SummaryData.usage`)에서 읽는다.
+금액은 계산하지 않는다 — 토큰 합계에 그날의 단가를 곱해 구한다(DESIGN §5 비용 최적화).
 크레딧/결제 오류(400/402 등 LLMError)는 재시도하지 않고 즉시 종료한다. 429만 full jitter로
 최대 2회 재시도 — 워커(`app/worker.py`)와 같은 정책.
 """
 
 import asyncio
-import logging
 import sys
 import time
 
@@ -32,18 +32,6 @@ from app.summarize.service import summarize_content
 DEFAULT_FEED = "https://uppity.co.kr/feed"  # seed 1순위 소스 (DESIGN §11)
 DEFAULT_N = 3  # README의 Ollama 실측과 같은 건수
 MAX_RATE_LIMIT_RETRIES = 2
-
-
-class _UsageCapture(logging.Handler):
-    """provider의 llm_usage 로그 레코드를 모아 표로 만든다."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.records: list[dict] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if getattr(record, "event", None) == "llm_usage":
-            self.records.append(record.__dict__)
 
 
 async def _summarize_with_retry(provider, *, title: str, body: str, chars_per_min: int):
@@ -71,8 +59,6 @@ async def main(feed_url: str, n: int) -> int:
         return 2
 
     setup_logging()
-    capture = _UsageCapture()
-    logging.getLogger("lede").addHandler(capture)
     provider = get_provider(settings)
 
     async with httpx.AsyncClient(
@@ -83,11 +69,11 @@ async def main(feed_url: str, n: int) -> int:
 
     cache: set[str] = set()  # contents.content_hash UNIQUE 대역
     rows: list[tuple[str, int, int, int, float]] = []
+    calls = 0  # provider를 실제로 부른 횟수
 
     # 1차: 캐시 미적용(모두 요약)
     for entry in entries:
         content_hash = compute_content_hash(entry.body)
-        before = len(capture.records)
         started = time.perf_counter()
         try:
             data = await _summarize_with_retry(
@@ -98,13 +84,14 @@ async def main(feed_url: str, n: int) -> int:
             return 1
         elapsed = time.perf_counter() - started
         cache.add(content_hash)
-        usage = capture.records[before]
+        usage = data.usage
+        calls += 1
         rows.append(
             (
                 entry.title,
-                usage["input_tokens"],
-                usage["cache_read"],
-                usage["output_tokens"],
+                usage.input_tokens or 0,
+                usage.cache_read_tokens or 0,
+                usage.output_tokens or 0,
                 elapsed,
             )
         )
@@ -112,7 +99,7 @@ async def main(feed_url: str, n: int) -> int:
         for line in data.summary.splitlines():
             print(f"    - {line}")
 
-    first_calls = len(capture.records)
+    first_calls = calls
 
     # 2차: 캐시 적용(같은 콘텐츠 재실행) → content_hash가 있으면 provider를 부르지 않는다
     started = time.perf_counter()
@@ -122,14 +109,14 @@ async def main(feed_url: str, n: int) -> int:
         await _summarize_with_retry(
             provider, title=entry.title, body=entry.body, chars_per_min=settings.chars_per_min
         )
+        calls += 1
     second_elapsed = time.perf_counter() - started
-    second_calls = len(capture.records) - first_calls
+    second_calls = calls - first_calls
 
     total_in = sum(r[1] for r in rows)
     total_cache = sum(r[2] for r in rows)
     total_out = sum(r[3] for r in rows)
     total_s = sum(r[4] for r in rows)
-    total_cost = sum(r["cost_usd"] for r in capture.records)
 
     print("\n| 기사 | input tok | cache read | output tok | 지연 |")
     print("|---|---:|---:|---:|---:|")
@@ -140,10 +127,7 @@ async def main(feed_url: str, n: int) -> int:
         f"| **{total_s:.2f}s** |"
     )
     total_tokens = total_in + total_cache + total_out
-    print(
-        f"\n1차(캐시 미적용): LLM 호출 {first_calls}회, 총 토큰 {total_tokens:,}, "
-        f"비용 ${total_cost:.6f}"
-    )
+    print(f"\n1차(캐시 미적용): LLM 호출 {first_calls}회, 총 토큰 {total_tokens:,}")
     print(f"2차(캐시 적용):   LLM 호출 {second_calls}회, 토큰 0, {second_elapsed * 1000:.1f}ms")
     return 0
 

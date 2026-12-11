@@ -7,7 +7,7 @@ HTML 제거(토큰 절약) → 길이 상한 → provider 호출(구조화 출�
 from dataclasses import dataclass
 
 from app.keywords import normalize_keywords
-from app.llm.provider import LLMProvider
+from app.llm.provider import LLMProvider, LLMUsage
 from app.reading_time import estimate_reading_time
 from app.text import html_to_text
 
@@ -17,6 +17,8 @@ class SummaryData:
     summary: str
     keywords: list[str]  # 정규화된 canonical 태그
     reading_time: int  # 분
+    # 이 요약을 만든 호출의 사용량. 저장하지 않는다 — 파이프라인이 로그와 실행 합계로 옮긴다
+    usage: LLMUsage
 
 
 async def summarize_content(
@@ -34,7 +36,8 @@ async def summarize_content(
     text = html_to_text(body)
     result = await provider.summarize(title=title, body=text[:max_chars] if max_chars else text)
     return SummaryData(
-        summary="\n".join(result.summary_lines),
-        keywords=normalize_keywords(result.keywords),
+        summary="\n".join(result.summary.summary_lines),
+        keywords=normalize_keywords(result.summary.keywords),
         reading_time=estimate_reading_time(text, chars_per_min),
+        usage=result.usage,
     )

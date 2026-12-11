@@ -1,6 +1,7 @@
 """dead-letter 저장/조회 (DESIGN §5 — N회 실패 기록하고 계속).
 
-record: 대상당 1행 upsert(attempts += 1). parked_content_ids: attempts 임계 이상(park) 집합.
+record: 대상당 1행 upsert(attempts += 1), 기록 뒤의 attempts를 돌려준다.
+parked_content_ids: attempts 임계 이상(park) 집합.
 excluded_content_ids: 이번 실행이 건드리지 않을 집합 = park + 재시도 간격이 안 지난 글.
 clear: 대상이 결국 성공했을 때 그 행을 지운다(해결된 실패를 목록에 남기지 않는다).
 delete: 행을 지워 park를 푼다 → 다음 실행에서 그 글을 다시 시도한다.
@@ -37,7 +38,7 @@ def truncate_error(error: str) -> str:
 
 
 class DeadLetterRepository(Protocol):
-    async def record(self, *, job_type: str, content_id: int | None, error: str) -> None: ...
+    async def record(self, *, job_type: str, content_id: int | None, error: str) -> int: ...
     async def list(self) -> list[DeadLetter]: ...
     async def delete(self, dead_letter_id: int) -> bool: ...
 
@@ -50,8 +51,14 @@ class SqlDeadLetterRepository:
 
     async def record(
         self, *, job_type: str, content_id: int | None, error: str, now: datetime | None = None
-    ) -> None:
-        """now를 주면 updated_at(마지막 실패 시각)을 그 값으로 적는다. 없으면 DB의 now().
+    ) -> int:
+        """실패를 기록하고, 기록 뒤의 attempts(이번 실패까지 센 횟수)를 돌려준다.
+
+        호출부는 그 값으로 "이번 실패로 park 임계에 닿았는가"를 로그에 남긴다. upsert의
+        RETURNING으로 받으므로 조회를 따로 보내지 않고, 다른 실행과 겹쳐도 이 문이 실제로
+        쓴 값이다(먼저 읽고 더하는 방식이면 사이에 낀 실패를 놓친다).
+
+        now를 주면 updated_at(마지막 실패 시각)을 그 값으로 적는다. 없으면 DB의 now().
 
         요약 파이프라인은 now를 준다 — 재시도 간격(excluded_content_ids)을 같은 시계로
         재야 하기 때문이다. 쓰는 쪽은 DB 시계, 읽는 쪽은 앱 시계면 두 시계의 차이만큼
@@ -65,16 +72,20 @@ class SqlDeadLetterRepository:
         )
         if now is not None:
             values["updated_at"] = now
-        stmt = pg_insert(DeadLetter).values(**values)
-        stmt = stmt.on_conflict_do_update(
-            constraint="uq_deadletter_job_content",
-            set_={
-                "attempts": DeadLetter.attempts + 1,
-                "error": error,
-                "updated_at": now if now is not None else func.now(),
-            },
+        stmt = (
+            pg_insert(DeadLetter)
+            .values(**values)
+            .on_conflict_do_update(
+                constraint="uq_deadletter_job_content",
+                set_={
+                    "attempts": DeadLetter.attempts + 1,
+                    "error": error,
+                    "updated_at": now if now is not None else func.now(),
+                },
+            )
+            .returning(DeadLetter.attempts)
         )
-        await self._session.execute(stmt)
+        return (await self._session.execute(stmt)).scalar_one()
 
     async def parked_content_ids(self, *, job_type: str, max_attempts: int) -> set[int]:
         rows = await self._session.scalars(

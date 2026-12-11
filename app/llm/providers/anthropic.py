@@ -8,10 +8,12 @@
   dead-letter로 가고, 인증·설정 문제(401·403·404)는 LLMConfigError로 실행을 즉시 접는다
 - 자격 증명이 없으면 생성 시점(워커 기동)에 읽을 수 있는 오류로 멈춘다
 - 타임아웃 명시(읽기 60초) → 응답 없는 호출이 잡 타임아웃보다 먼저 일시 장애로 끝난다
-- usage(토큰)·추정 비용을 구조화 로깅 → README의 "측정된 숫자" 근거
+- usage(토큰·캐시 읽기/쓰기·지연)를 LLMUsage로 돌려준다 → 파이프라인이 content id를 붙여
+  로그로 남기고 실행 합계를 낸다(README의 "측정된 숫자" 근거). 금액은 계산하지 않는다 —
+  단가는 설정에 없고 바뀌는 값이다(app/llm/provider.py LLMUsage)
 """
 
-import logging
+import time
 from typing import Any
 
 import anthropic
@@ -19,15 +21,18 @@ from anthropic import AsyncAnthropic
 from anthropic.types import MessageParam, TextBlockParam, ToolChoiceToolParam, ToolParam
 from pydantic import ValidationError
 
-from app.llm.provider import LLMConfigError, LLMError, LLMTransientError, classify_status
+from app.llm.provider import (
+    LLMConfigError,
+    LLMError,
+    LLMResult,
+    LLMTransientError,
+    LLMUsage,
+    classify_status,
+    token_count,
+)
 from app.llm.schema import LLMSummary
 
-logger = logging.getLogger("lede.llm.anthropic")
-
-# Haiku 4.5 단가 (USD per 1M tokens). 캐시 read는 ~0.1x.
-_PRICE_INPUT = 1.0
-_PRICE_OUTPUT = 5.0
-_PRICE_CACHE_READ = 0.1
+PROVIDER_NAME = "anthropic"
 
 # 호출 타임아웃. SDK 기본값은 연결 5초 / 읽기 600초인데, 실측 호출은 건당 약 5초다
 # (docs/ANTHROPIC-실측.md). 기본값을 그대로 두면 "일시 장애 3회 연속 → 그 실행의 요약을
@@ -130,7 +135,7 @@ class AnthropicProvider:
             _require_credentials(client)
         self._client = client
 
-    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+    async def summarize(self, *, title: str, body: str) -> LLMResult:
         # SDK의 TypedDict로 타입을 밝혀 둔다 — 키 이름을 틀리면 mypy가 잡는다
         system: list[TextBlockParam] = [
             {
@@ -145,6 +150,7 @@ class AnthropicProvider:
             {"role": "user", "content": f"제목: {title}\n\n본문:\n{body}"}
         ]
         tool_choice: ToolChoiceToolParam = {"type": "tool", "name": _TOOL_NAME}
+        started = time.perf_counter()
         try:
             resp = await self._client.messages.create(
                 model=self._model,
@@ -155,40 +161,55 @@ class AnthropicProvider:
                 tool_choice=tool_choice,
             )
         except anthropic.APIError as exc:
-            raise _to_llm_error(exc) from exc
+            error = _to_llm_error(exc)
+            # 응답이 없으니 토큰은 모른다. 걸린 시간만 싣는다 — 타임아웃이 이어지는 날
+            # "요약 단계가 어디에 시간을 썼는가"가 합계에 남는다.
+            error.usage = self._usage(started)
+            raise error from exc
 
-        self._log_usage(resp.usage)
+        # 여기부터의 실패(tool_use 없음·스키마 불일치)는 토큰 값을 이미 치른 실패다 →
+        # 예외에도 같은 사용량을 싣는다.
+        usage = self._usage(started, resp.usage)
 
         block = next((b for b in resp.content if b.type == "tool_use"), None)
         if block is None:
-            raise LLMError(f"no tool_use block (stop_reason={resp.stop_reason})")
+            raise _with_usage(
+                LLMError(f"no tool_use block (stop_reason={resp.stop_reason})"), usage
+            )
         # ValidationError만 잡는다 — "출력이 스키마에 안 맞는다"만 글의 실패다. except Exception
         # 이면 검증 함수의 버그(TypeError 등)까지 dead-letter에 쌓여 글이 park되고 버그는 묻힌다.
         try:
-            return LLMSummary.model_validate(block.input)
+            summary = LLMSummary.model_validate(block.input)
         except ValidationError as exc:
-            raise LLMError(f"invalid structured output: {exc}") from exc
+            raise _with_usage(LLMError(f"invalid structured output: {exc}"), usage) from exc
+        return LLMResult(summary=summary, usage=usage)
 
     async def aclose(self) -> None:
         """워커 종료 시 SDK의 HTTP 커넥션을 닫는다."""
         await self._client.close()
 
-    def _log_usage(self, usage: Any) -> None:
-        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-        cost = (
-            usage.input_tokens * _PRICE_INPUT
-            + cache_read * _PRICE_CACHE_READ
-            + usage.output_tokens * _PRICE_OUTPUT
-        ) / 1_000_000
-        logger.info(
-            "llm_usage",
-            extra={
-                "event": "llm_usage",
-                "provider": "anthropic",
-                "model": self._model,
-                "input_tokens": usage.input_tokens,
-                "cache_read": cache_read,
-                "output_tokens": usage.output_tokens,
-                "cost_usd": round(cost, 6),
-            },
+    def _usage(self, started: float, usage: Any = None) -> LLMUsage:
+        """SDK의 usage → 공통 이름(LLMUsage). usage가 None이면 응답을 받지 못한 호출이다.
+
+        캐시 필드는 이 공급자에 있는 개념이므로, 응답은 왔는데 값이 비어 있으면 0으로 센다
+        (None은 "캐시가 없는 공급자"를 뜻한다). input_tokens는 SDK 정의 그대로 캐시와 무관한
+        새 입력이다 — 캐시 분량을 더하지 않는다(단가가 달라 따로 세야 금액을 낼 수 있다).
+        """
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        if usage is None:
+            return LLMUsage(provider=PROVIDER_NAME, model=self._model, latency_ms=latency_ms)
+        return LLMUsage(
+            provider=PROVIDER_NAME,
+            model=self._model,
+            latency_ms=latency_ms,
+            input_tokens=token_count(getattr(usage, "input_tokens", None)),
+            output_tokens=token_count(getattr(usage, "output_tokens", None)),
+            cache_read_tokens=token_count(getattr(usage, "cache_read_input_tokens", None)) or 0,
+            cache_creation_tokens=token_count(getattr(usage, "cache_creation_input_tokens", None))
+            or 0,
         )
+
+
+def _with_usage(error: LLMError, usage: LLMUsage) -> LLMError:
+    error.usage = usage
+    return error

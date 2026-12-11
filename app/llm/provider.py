@@ -22,18 +22,81 @@ LLMConfigError가 LLMTransientError의 하위인 이유: "글 탓이 아니다 �
 
 상태 코드 → 예외 변환은 두 공급자가 같은 표(classify_status)를 쓴다. 한쪽만 고치면
 같은 404가 공급자에 따라 다르게 처리된다.
+
+사용량(LLMUsage)도 같은 방식이다 — 공급자마다 응답의 필드 이름이 다르지만(Anthropic
+`input_tokens`, Ollama `prompt_eval_count`) 이 파일의 이름 하나로 옮겨서 내보낸다.
+provider는 사용량을 로그로 남기지 않고 값으로 돌려준다: 로그 한 줄에 content id를 붙이고
+실행 합계를 내는 것은 그 값을 아는 요약 파이프라인(app/summarize/pipeline.py)이다.
 """
 
 from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.llm.schema import LLMSummary
 
 
+@dataclass(frozen=True, slots=True)
+class LLMUsage:
+    """LLM 호출 한 번의 사용량 — 두 공급자가 같은 이름으로 채운다 (DESIGN §5 비용 최적화).
+
+    금액은 싣지 않는다. 단가는 설정에 없고 공급자가 바꾸는 값이라, 코드에 박아 두면
+    로그의 금액이 조용히 틀린다. 토큰 수는 응답이 알려 준 사실이므로 그것만 남기고,
+    금액은 읽는 쪽이 그날의 단가를 곱해 구한다.
+
+    None은 "0"이 아니라 "이 공급자·이 호출에는 그 값이 없다"는 뜻이다:
+    - 실패한 호출(응답을 받지 못함)은 토큰이 전부 None이고 latency_ms만 있다.
+    - Ollama에는 프롬프트 캐시가 없어 cache_* 가 항상 None이다.
+
+    input_tokens는 캐시와 무관하게 새로 처리된 입력이다(Anthropic의 정의). 캐시에서 읽은
+    분량·캐시에 쓴 분량은 단가가 달라 따로 센다.
+    latency_ms는 provider가 요청을 보내고 응답을 받기까지 잰 벽시계 시간이다 — 서버가
+    보고하는 시간(Ollama total_duration)이 아니라 잡의 시간 예산이 실제로 쓴 시간.
+    """
+
+    provider: str
+    model: str
+    latency_ms: int
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_creation_tokens: int | None = None
+
+    def as_log_fields(self) -> dict[str, Any]:
+        """로그 extra에 펼쳐 넣을 dict. 값이 None인 키도 뺀 것 없이 싣는다 — 공급자가
+        달라도 로그 한 줄의 키 집합이 같아야 한 가지 질의로 합산할 수 있다."""
+        return asdict(self)
+
+
+def token_count(value: Any) -> int | None:
+    """응답의 토큰 수 필드 → int. 숫자가 아니면 None — 사용량 때문에 요약을 버리지 않는다.
+
+    bool은 int의 하위 클래스라 따로 거른다(True가 1토큰으로 합산되는 것 방지).
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return int(value)
+
+
+@dataclass(frozen=True, slots=True)
+class LLMResult:
+    """provider.summarize()의 반환값 — 검증된 요약과 그 호출의 사용량."""
+
+    summary: LLMSummary
+    usage: LLMUsage
+
+
 class LLMError(Exception):
-    """LLM 호출 실패. 한 건 실패는 격리하고 계속 진행한다 (DESIGN §5)."""
+    """LLM 호출 실패. 한 건 실패는 격리하고 계속 진행한다 (DESIGN §5).
+
+    usage: 실패한 호출도 시간과(응답을 받았다면) 토큰을 썼다. 잘못된 구조화 출력은 토큰
+    값을 다 치르고 난 실패다 — 성공한 호출만 세면 실행 합계가 실제보다 작다. provider가
+    아는 만큼 채워 싣고, 모르면 None으로 둔다.
+    """
+
+    usage: LLMUsage | None = None
 
 
 class LLMTransientError(LLMError):
@@ -134,4 +197,4 @@ def parse_retry_after(
 
 
 class LLMProvider(Protocol):
-    async def summarize(self, *, title: str, body: str) -> LLMSummary: ...
+    async def summarize(self, *, title: str, body: str) -> LLMResult: ...

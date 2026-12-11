@@ -9,6 +9,7 @@
 > 개정: v1.6 (2026-12-11) — 메모리·데이터 접근 리뷰 반영: 피드 크기·수신 시간 상한과 provider 타임아웃 명시(§5), 임베딩 실행당 상한 `EMBED_BATCH_LIMIT`(§5·§10), 묶음 쓰기 — 임베딩 저장은 배치당 문 하나, 수집은 조회로 거른 새 글만 INSERT(§5), 측정된 한계와 재측정 조건 표(§8)
 > 개정: v1.7 (2026-12-11) — 정합성 리뷰 반영: 다이제스트 작업을 유저별 락으로 직렬화하고 밀린 pending 다이제스트를 다음 실행이 다시 발송, 빈 다이제스트·후보 기간 기준·`digests.status` CHECK 정리(§5·§8), 파이프라인 단계가 실패해도 다이제스트 잡을 건다(§5), dead-letter attempts를 실행 단위로 세고 성공하면 지움(§5), 겹쳐 도는 요약 실행 차단(§5), LLM 출력 보정·검증 — 요약 줄 수·키워드 수(§5), 키워드 정규화에 유니코드 NFKC 적용(§5)
 > 개정: v1.8 (2026-12-11) — 장애 대응 리뷰 반영: 스케줄러의 기동 시 따라잡기와 큐 등록 재시도(§2·§5), worker 감시 스크립트의 정상 종료 — 신호 전달 후 자식을 기다림(§2), 저장소 restart 정책과 Redis 영속화(AOF·이름 있는 볼륨)(§8), app·worker health check(§8), DB 시간 상한과 DB 장애의 503 응답(§5·§8), LLM 오류 분류 — 설정·인증 오류는 dead-letter에 쌓지 않음(§5), 수집 중 DB 오류의 소스 단위 격리(§5)
+> 개정: v1.9 (2026-12-11) — 관측 리뷰 반영: 모든 로그 줄에 실행 문맥(job_id·job_try·digest_date)을 싣고 단계별 소요 시간을 남김, 다이제스트 잡의 결과를 `digest_done` 한 줄로 기록, Arq·APScheduler·uvicorn 로그를 같은 JSON 모양으로 통일(§8 "관측"), 실행당 LLM 사용량 합계, `summaries.created_at`(§5), compose 로그 회전(§8), 설정 검증 강화
 > 상태: APPROVED
 > 모드: Builder (백엔드 포트폴리오)
 > 참조 기획서: [PROJECT_PLAN.md](./PROJECT_PLAN.md)
@@ -137,7 +138,7 @@ Redis                    작업 대기열 + 캐시                         ← �
 | `users` | id, email, nickname, created_at | MVP는 seed 1명. 비밀번호/인증은 V2 |
 | `sources` | id, source_name, **source_url**, source_type | RSS URL 등록. `source_url` UNIQUE → 같은 피드의 중복 등록 차단. seed는 `ON CONFLICT`로 멱등(여러 번 돌려도 1행) |
 | `contents` | id, source_id, title, content, **original_url**, published_at, **content_hash**, collected_at | `content_hash` UNIQUE로 본문이 같은 글 차단 + 요약 캐시 키. `original_url`(정규화된 URL) UNIQUE로 주소가 같은 글 차단. `collected_at`은 발행일 없는 글의 후보 기간 판정용 |
-| `summaries` | id, content_id, summary, keywords, reading_time, **embedding** | 본문 해시 기준 캐싱 → 같은 글 재요약 금지. **keywords는 JSONB 배열**(정규화된 canonical 태그, 필요 시 GIN 인덱스). **embedding은 `vector(1024)`**(bge-m3 기준, V3) — NULL이면 `embed_pending` 대상. 모델 교체로 차원이 바뀌면 마이그레이션 필요 |
+| `summaries` | id, content_id, summary, keywords, reading_time, **embedding**, **created_at** | 본문 해시 기준 캐싱 → 같은 글 재요약 금지. **keywords는 JSONB 배열**(정규화된 canonical 태그, 필요 시 GIN 인덱스). **embedding은 `vector(1024)`**(bge-m3 기준, V3) — NULL이면 `embed_pending` 대상. 모델 교체로 차원이 바뀌면 마이그레이션 필요. **created_at은 요약이 저장된 시각**(timestamptz, NOT NULL, 기본값 `now()`, v1.9) — "이 글이 언제 요약됐는가"를 로그 없이 테이블로 답한다. 컬럼 추가(마이그레이션 0007) 이전에 요약된 행에는 마이그레이션 적용 시각이 들어 있다(진짜 요약 시각은 남아 있지 않다) |
 | `user_interests` | id, user_id, keyword | 점수 계산 입력. **등록 시 키워드 정규화 함수 적용** (아래 적용 정책 참고) |
 | `user_events` | id, user_id, content_id, event_type(view/click/save), created_at | V4 추천 엔진용 데이터 적재 (MVP는 쌓기만) |
 | `digests` | id, user_id, **digest_date**, status, sent_at | 하루 한 통 발송 단위. **(user_id, digest_date) UNIQUE = 발송 idempotency의 실체**(같은 날 두 번째 행을 막는다 — 이미 있는 행을 두 번 보내는 것은 아래 "다이제스트 상태와 직렬화"의 락이 막는다). `status`는 `pending`·`sent` 둘뿐이고 CHECK로 강제, 기본값 `pending`. `sent_at`은 발송이 끝난 뒤의 시각 |
@@ -155,6 +156,8 @@ Redis                    작업 대기열 + 캐시                         ← �
 - **예상 읽기 시간은 LLM이 아니라** 본문 글자수 ÷ 분당 속도로 직접 계산
 - 출력은 **구조화(JSON)** 로 받아 파싱
 - `content_hash` 캐싱으로 동일 콘텐츠 재요약 0회
+- **사용량은 평소 실행에서 측정된다 (v1.9)** — provider는 호출마다 사용량을 값(`LLMUsage`)으로 돌려주고, 필드 이름은 공급자와 무관하게 하나다: `input_tokens`·`output_tokens`·`cache_read_tokens`·`cache_creation_tokens`·`latency_ms`·`model`·`provider`. 그 공급자·그 호출에 없는 값은 0이 아니라 null이다(Ollama의 캐시 토큰, 응답을 받지 못한 호출의 토큰). 요약 파이프라인이 호출마다 `llm_usage` 로그 한 줄(content id 포함)을 남기고, 실행 합계(`llm_calls`·토큰 4종·`llm_latency_ms`)를 요약 단계 결과에 싣는다 — "오늘 실행이 얼마나 썼는가"는 단계 결과 한 줄에서 읽는다. 실패한 호출도 합계에 든다: 잘못된 구조화 출력은 토큰을 다 쓰고 난 실패다. 임베딩은 배치마다 `embedding_usage` 한 줄(건수·모델·지연, 서버가 알려 주면 토큰)과 단계 결과의 호출 수·지연 합계(`embed_calls`·`embed_latency_ms`)
+- **코드는 금액을 계산하지 않는다 (v1.9)** — 로그와 결과에는 토큰 수만 있다. 단가는 설정에 없고 공급자가 바꾸는 값이라, 코드에 상수로 두면 로그의 금액이 조용히 틀린다(예전 `cost_usd`는 Haiku 4.5 단가를 코드에 박아 두었고 캐시 쓰기 분량은 세지 않았다). 금액은 토큰 합계에 그날의 공시 단가를 곱해 구한다
 
 ### 실패 처리 (확정 — 신규)
 - **재시도/백오프:** LLM·SES·RSS 호출은 지수 백오프로 재시도. 재시도 단위는 경로마다 다르다 — LLM 429는 **`run_pipeline` 잡 단위**, 발송 실패는 **다이제스트 잡 단위**(둘 다 Arq `Retry`, 시도 횟수는 잡마다 따로), RSS는 **소스 단위**(잡 안에서)
@@ -175,7 +178,7 @@ Redis                    작업 대기열 + 캐시                         ← �
   - **요약 저장 실패도 그 글의 실패다 (v1.8)** — LLM 출력은 받았는데 INSERT가 거부되면(예: 출력에 NUL이 섞임) 그 글의 트랜잭션만 롤백하고 dead-letter에 기록한 뒤 다음 글로 간다. 예외를 올리면, 대기 글을 id 순으로 읽으므로 같은 글이 매 실행의 맨 앞에서 배치를 죽이고 뒤의 글은 영영 요약되지 않는다. 연결이 끊겼거나 DB 쪽 문제(SQLSTATE 08·53·57·58)면 격리하지 않고 올린다 — 장애 한 번을 dead-letter 50건으로 바꾸지 않는다. 알려진 원인인 NUL·짝 없는 서로게이트는 출력 스키마에서 그 글자만 지워 저장까지 가지 않게 한다(수집 쪽과 같은 처리)
 - **LLM 오류 분류 (v1.4, v1.8 개정):** "누구 탓인가"로 나눈다. dead-letter는 **글 때문에 난 실패**만 받는다 — 잘못된 구조화 출력(스키마 검증 실패)과 400·413·422. **일시 장애**(연결 실패·타임아웃·408·409·5xx)는 글 탓이 아니므로 쌓지 않고 다음 실행으로 미룬다 — 구분하지 않으면 공급자가 며칠 죽은 것만으로 밀린 글이 전부 park되어 영구 제외된다. 일시 장애가 3회 연속되면 공급자가 내려간 것으로 보고 그 실행의 요약을 접는다(남은 글마다 타임아웃을 기다리지 않음). **429**는 `run_pipeline` 잡 단위 full jitter 재시도이고, 마지막 시도에서도 429면 잡을 실패시키지 않고 이미 요약된 글로 다이제스트 잡을 건다
   - **설정·인증 문제는 글의 실패가 아니다 (v1.8)** — 401·403·404와 그 밖의 4xx(위 목록에 없는 것)는 어느 글을 보내도 같은 답이 온다: API 키가 틀렸거나, Ollama에 모델을 내려받지 않았거나(404), 모델 이름이 오타다. 예전에는 4xx 전부가 영구 오류라, 모델이 없는 채로 사흘을 돌면 밀린 글이 전부 park되고 나흘째부터는 실행마다 0건을 보고하며 멀쩡해 보였다 — 일시 장애를 쌓지 않는 이유와 똑같은 상황이다. 이 오류는 별도 유형(`LLMConfigError`)으로 올려 **첫 건에서 그 실행의 요약을 접고**(틀린 키로 49건을 더 부를 이유가 없다) 오류 로그(`summarize_config_error`)를 한 줄 남긴다. dead-letter에는 쌓지 않고, 잡도 재시도하지 않는다(몇 분 뒤에도 같은 답이다). 이미 요약된 글로 다이제스트는 나간다. 모르는 4xx를 글 탓이 아닌 쪽으로 보내는 것은 의도다 — 글을 벌주는 쪽이 기본이면 새 종류의 설정 문제마다 글이 park된다. 남는 한계: 400은 설정 문제일 수도 있지만(잘못된 요청 옵션 등) 상태 코드로는 가릴 수 없어 글 탓으로 둔다
-  - **필요한 설정은 워커 기동 때 확인한다 (v1.8)** — 고른 공급자의 자격 증명(Anthropic)이나 서버 주소·모델 이름(Ollama)이 없으면 워커가 뜨지 않고 무엇이 빠졌는지 말한다. Anthropic SDK는 키가 없어도 생성에는 성공하고 첫 호출에서 `TypeError`를 내는데, 그건 SDK의 API 오류가 아니라서 요약 잡이 매일 알아보기 어려운 오류로 죽었다. 네트워크 확인(키가 맞는지, 모델이 있는지)은 기동 때 하지 않는다 — 첫 호출의 401·404가 위 경로로 알린다
+  - **필요한 설정은 워커 기동 때 확인한다 (v1.8)** — 고른 공급자의 자격 증명(Anthropic)이나 서버 주소·모델 이름(Ollama)이 없으면 워커가 뜨지 않고 무엇이 빠졌는지 말한다. Anthropic SDK는 키가 없어도 생성에는 성공하고 첫 호출에서 `TypeError`를 내는데, 그건 SDK의 API 오류가 아니라서 요약 잡이 매일 알아보기 어려운 오류로 죽었다. 네트워크 확인(키가 맞는지, 모델이 있는지)은 기동 때 하지 않는다 — 첫 호출의 401·404가 위 경로로 알린다. 임베딩 쪽도 같다(v1.9): Ollama 주소·모델 이름이 비었거나 `SCORING_STRATEGY=embedding`에 `EMBEDDING_PROVIDER=fake`면(가짜 벡터가 저장되고, NULL만 채우는 임베딩 단계가 다시 만들지 않는다) 워커가 뜨지 않는다. 설정 로드 단계에서는 필드 사이의 관계도 본다 — `(DIGEST_CANDIDATE_DAYS + 1) × DIGEST_LOCK_TIMEOUT_SECONDS`가 잡 타임아웃(1,800초)보다 작아야 하고, `DIGEST_CANDIDATE_DAYS`는 30 이하(출발값)다. 검증 오류에는 입력값을 싣지 않는다(DB URL의 비밀번호가 기동 로그에 남지 않게)
   - **실패 원인은 로그에 남긴다 (v1.8)** — 결과 dict에는 건수만 있다. 429·일시 장애·설정 오류·dead-letter 기록·임베딩 배치 실패·다이제스트 잡 재시도마다 구조화 경고를 한 줄 남긴다(content id 또는 배치 범위 + 오류 문구 앞 500자 — 본문은 싣지 않는다)
 - **요약은 건별 커밋 (v1.4):** LLM 호출은 느리고 비용이 든다. 한 건 끝날 때마다 커밋해, 도중에 프로세스가 죽거나 잡 타임아웃에 걸려도 끝난 요약은 남는다(재요약 0회 유지). 한 실행의 요약 건수는 `SUMMARIZE_BATCH_LIMIT`(기본 50)으로 제한하고 남은 글은 다음 실행이 이어서 처리한다
   - **요약 실행은 한 번에 하나 (v1.7)** — 수동으로 건 `run_pipeline`·`summarize_pending`이 스케줄 실행과 겹치면 두 실행이 같은 "요약 없는 글"을 읽어 글마다 LLM을 두 번 부른다(재현: 4건 → 호출 8회. 행은 UNIQUE가 4건으로 막지만 비용은 이미 나갔다). 요약 단계가 시작할 때 Postgres **세션 수준 advisory lock**을 try로 잡고, 못 잡으면 기다리지 않고 `skipped_concurrent`로 끝낸다(진행 중인 실행이 그 글들을 처리한다). 트랜잭션 수준 락이나 행 락(`FOR UPDATE SKIP LOCKED`)을 쓰지 않는 이유가 건별 커밋이다 — 둘 다 커밋에서 풀리므로 첫 글이 끝나는 순간 사라지고, 유지하려면 LLM을 기다리는 동안 트랜잭션을 열어 둬야 한다. 세션 수준 락은 커넥션이 쥐므로, 커밋마다 커넥션을 풀에 돌려주는 작업 세션과 별도로 **전용 커넥션**(AUTOCOMMIT) 하나를 실행 내내 붙잡는다. 실행이 끝나면(예외 포함) 직접 풀고, 프로세스가 죽으면 커넥션이 끊기며 서버가 푼다 — 테이블에 적는 락 표시와 달리 사람이 풀 일이 없다. 푸는 데 실패하면(락 커넥션이 배치 도중 끊김 — Postgres 재시작·유휴 연결 정리) 그 커넥션을 버리고 경고만 남긴다: 끊긴 커넥션의 락은 서버가 이미 풀었고, 건별로 커밋된 배치를 실패한 잡으로 보고하면 뒤의 임베딩까지 건너뛴다. 그 순간부터 실행이 끝날 때까지는 락이 없어 다른 실행이 겹칠 수 있다(행은 UNIQUE가 막는다). 겹친 실행은 요약만 건너뛰고 나머지 단계는 그대로 진행한다
@@ -329,10 +332,38 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 - **worker의 `stop_grace_period`는 30초 (v1.8)** — 감시 스크립트가 SIGTERM을 전달하고 Arq가 잡을 취소·정리하는 시간이다(§2 "스케줄러 프로세스와 감시")
 - **host 공개 포트는 환경변수로 옮길 수 있다 (v1.8)** — `POSTGRES_HOST_PORT`(기본 5433)·`REDIS_HOST_PORT`(기본 6379). host에 이미 Redis·PostgreSQL이 떠 있어도 compose 파일을 고치지 않고 띄운다. 공개 자체는 기본으로 유지한다 — 인프라만 띄우고 앱을 host에서 돌리는 로컬 개발 경로가 쓴다
 - **CI가 compose를 실제로 띄운다 (v1.8)** — `docker compose config -q`, 감시 스크립트 검사, `docker compose up -d --build --wait` 후 `/health`·`/health/ready` 호출, worker 정지 시 종료 코드 0 확인. 성공 기준 1(§9)이 머지 전에 깨지지 않게 한다
+- **컨테이너 로그는 회전시킨다 (v1.9)** — 기본 로그 드라이버(json-file)는 크기 제한이 없어 서비스당 10 MB × 3개로 묶는다(측정한 값이 아니라 출발값). 로그는 컨테이너의 로그 드라이버에만 있고 컨테이너를 다시 만들면(`docker compose down`, `up --build`) 사라진다 — "로그 + 작업 결과 테이블"(§2)의 받아들인 한계이고, 로그 수집기는 두지 않는다. 남아야 하는 사실(발송 여부, 실패 중인 글)은 테이블에 있다
 - 의존성은 `uv.lock`으로 버전을 고정한다 — 로컬·Docker·CI가 같은 버전을 설치해야 "재현"이 시간이 지나도 유지된다
 - README에 아키텍처 다이어그램 + 분리 설계 근거
 - 기획서의 AWS EC2/RDS/S3는 **"이런 클라우드 아키텍처를 안다"는 설계 의도**로 README에 명시 (실제 상시배포는 안 함)
 - 라이브 URL이 필요해지면 → 배치 성격에 맞는 **Lambda + EventBridge(cron)** 를 후속 마일스톤으로 (비용 거의 0). MVP 범위 아님.
+
+### 관측 (v1.9)
+
+모니터링 도구는 두지 않는다(§2). 볼 수 있는 것은 **stdout의 JSON 로그**와 **작업 결과 테이블**(`digests`·`dead_letters`)뿐이므로, "오늘 무슨 일이 있었나"에 그 둘만으로 답할 수 있어야 한다. 코드: `app/logging_config.py`.
+
+- **한 줄 = JSON 하나, 모든 프로세스가 같은 모양** — 공통 키는 `ts`·`level`·`logger`·`msg`이고, lede.* 로그는 `event`와 구조화 필드를 더한다. Arq·APScheduler·uvicorn의 로그도 같은 핸들러로 받는다. 전에는 일반 텍스트로 같은 스트림에 섞여 나왔다 — Arq 줄에는 날짜가 없었고, 잡 타임아웃과 처리되지 않은 예외는 Arq의 여러 줄짜리 traceback으로만 남았고, APScheduler는 핸들러가 없어 WARNING 이상만 시각 없이 stderr로 나왔다. 핸들러는 네 로거(`lede`·`arq`·`apscheduler`·`uvicorn`)에만 달고 전파를 끊어 한 레코드가 한 번만 나온다. 루트 로거에는 달지 않는다 — 다른 라이브러리가 무엇을 내보낼지는 이 프로젝트가 정하지 못한다.
+  - **예외는 그 줄의 필드다** — `exc_type`·`exc_msg`(500자)·`exc`(traceback, 4,000자: 넘으면 앞과 뒤를 남기고 가운데를 버린다). 메시지 본문은 2,000자, 오류 문구 필드(`error`)는 어디서나 500자에서 자른다(`describe_error` 한 곳) — 오류 문구는 남이 만들고, DB 오류에는 SQL과 파라미터 조각이 실린다.
+  - **uvicorn 접근 로그는 남기되 성공한 `GET /health`만 버린다** — API 요청의 기록은 이것뿐이라 남긴다. 다만 compose의 healthcheck가 부르는 줄이 하루 수천 줄이라 파이프라인의 몇 줄을 덮는다. 실패한 확인과 `/health/ready`는 남는다.
+  - 남는 한계: Arq가 워커 기동 직후 찍는 두 줄("Starting worker …", Redis 정보)은 `startup` 훅보다 먼저라 Arq의 기본 포맷으로 나온다. `arq --custom-log-dict app.logging_config.ARQ_LOG_CONFIG`로 띄우면 그 줄도 JSON이 된다.
+- **실행 문맥** — 잡이 시작할 때 `job`·`job_id`·`job_try`(와 날짜가 정해지면 `digest_date`)를 `contextvars`에 두고, 핸들러의 필터가 그 잡 안에서 남는 **모든** 줄에 싣는다. 수집·요약·provider는 자기가 어느 잡 안에서 도는지 모른다 — 인자로 끌고 다니지 않는다. `job_id`로 거르면 한 실행의 줄(dead-letter, LLM 사용량, 서드파티 로그 포함)이 모인다. 스케줄 실행의 `job_id`는 `pipeline:<날짜>`·`digest:<날짜>`라 날짜로도 찾는다.
+  - **잡끼리 섞이지 않는 이유** — Arq는 잡마다 asyncio 태스크를 따로 만들고, 태스크는 만들어질 때 문맥을 복사해 간다. 잡 안에서 넣은 값은 그 복사본에만 있다. 그래도 잡이 끝날 때(예외·취소 포함) 되돌린다 — 태스크를 거치지 않는 직접 호출에서 새지 않게 한다. `run_pipeline`이 직접 부르는 단계(수집·요약·임베딩)는 문맥을 새로 열지 않고 그 실행의 것을 쓴다.
+  - Arq 자신의 줄("→ 시작", "← 끝", "! failed")은 워커의 태스크에서 찍혀 문맥이 없다. 대신 메시지에 `<job_id>:<함수 이름>`이 있다.
+- **실행의 시작과 끝을 한 줄씩 남긴다**
+
+  | 이벤트 | 수준 | 필드 (실행 문맥 외) |
+  |--------|------|---------------------|
+  | `pipeline_enqueued` (스케줄러) | INFO | `job_id`, `digest_date`, `enqueued`(같은 날짜가 이미 있으면 false) |
+  | `pipeline_started` | INFO | `scoring_strategy`, `max_tries` |
+  | `pipeline_done` | INFO / WARNING | `collect`·`summarize`·`embed`(단계 결과), `digest`(`job_id`·`enqueued`), `stage_ms`(돈 단계별 ms), `duration_ms`, `problems` |
+  | `pipeline_failed_digest_enqueued` | WARNING | `enqueued`, `error`, `stage_ms`(마지막 키가 실패한 단계), `duration_ms` |
+  | `digest_done` | INFO / ERROR | `status`, `digest_id`, `items`, `resent`(다시 보낸 밀린 다이제스트 수), `duration_ms` |
+  | `digest_failed` | ERROR | `error`, `max_tries`, `duration_ms` — 재시도를 다 쓴 발송·임베딩·락 실패 |
+
+  - **`pipeline_started`가 있는 이유** — 끝 줄이 없는 실행(취소·강제 종료·재시도 대기)을 "돌지 않은 날"과 구분한다.
+  - **`pipeline_done`의 수준은 결과를 따른다** — 잡이 끝까지 갔어도 볼 일이 남았으면 WARNING이고 `problems`에 이유를 적는다: 끝내 실패한 소스, 요약의 설정 오류·마지막 시도의 429·dead-letter·미뤄진 글, 실패한 임베딩 배치. 하루 한 줄인 요약 줄이 늘 INFO면 "WARNING 이상만 보기"로는 문제 있는 날을 고를 수 없다. ERROR는 쓰지 않는다 — 잡 자체가 실패한 경우의 몫이고 그 줄은 Arq가 남긴다(traceback 포함).
+  - **`digest_done`이 있는 이유** — 다이제스트 잡은 결과를 Redis에 남기지 않고(§5 "다이제스트 잡의 id"), `skipped_no_items`·`no_seed_user`는 `digests` 행도 남기지 않는다. 이 줄이 없으면 "오늘 왜 메일이 안 왔는가"에 답할 기록이 없다. `sent`·`already_sent`·`skipped_no_items`는 설계가 정한 정상 종료라 INFO, `no_seed_user`만 ERROR다 — 잡은 성공으로 끝나지만 seed를 넣기 전에는 메일이 영영 나가지 않는다(요약의 설정 오류와 같은 종류).
+- 소요 시간은 로그에만 있다. 실행 이력 테이블은 두지 않는다 — 하루 한 번 도는 배치에 조회할 이력이 생기기 전에는 줄 두 개로 충분하다.
 
 ### 측정된 한계와 재측정 조건 (v1.6)
 
@@ -369,7 +400,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 - [x] 관심사와 키워드가 전혀 겹치지 않는 콘텐츠는 다이제스트에 미포함 — **`SCORING_STRATEGY=jaccard`(기본) 기준.** `embedding` 전략은 하한선이 없어 미보장(§5 "알려진 한계")
 - [x] LLM 호출 실패가 전체 파이프라인을 멈추지 않음 (실패 격리 + `dead_letters` retry-then-park, 일시 장애는 park하지 않음 — `tests/integration/test_pipeline_jobs.py`)
 - [x] pytest가 가짜 LLM provider로 비용 0원에 파이프라인 통과
-- [x] LLM 비용을 측정된 숫자로 README에 제시 (캐싱 전/후 비교 — 로컬 EXAONE 3.5 기준 토큰·시간, Anthropic Haiku 4.5 기준 토큰·시간·USD는 [ANTHROPIC-실측.md](./ANTHROPIC-실측.md))
+- [x] LLM 비용을 측정된 숫자로 README에 제시 (캐싱 전/후 비교 — 로컬 EXAONE 3.5 기준 토큰·시간, Anthropic Haiku 4.5 기준 토큰·시간·USD는 [ANTHROPIC-실측.md](./ANTHROPIC-실측.md)). 평소 실행의 사용량은 요약 단계 결과의 토큰·지연 합계로 남는다(v1.9, §5 비용 최적화) — USD는 코드가 내지 않고 토큰 × 공시 단가로 구한다
 
 ---
 

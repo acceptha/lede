@@ -851,6 +851,160 @@ async def test_schema_or_driver_errors_are_not_counted_as_a_failed_source(
         await _collect_with_db_error(monkeypatch, error_type("INSERT ...", {}, Exception("boom")))
 
 
+# --- 수집 루프: 소스별 로그와 URL 가리기 ---------------------------------------
+
+
+@pytest.fixture
+def collect_log():
+    """lede.collect 로거의 INFO 이상 레코드를 모은다 (rss_log와 같은 이유로 직접 붙인다).
+
+    소스별 성공 줄은 INFO다. 앱을 띄우지 않은 테스트 실행에서는 로거 수준이 WARNING이라
+    여기서 INFO로 내렸다가 되돌린다.
+    """
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Collect(level=logging.INFO)
+    logger = logging.getLogger("lede.collect")
+    previous = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    yield records
+    logger.removeHandler(handler)
+    logger.setLevel(previous)
+
+
+def _collect_events(records: list[logging.LogRecord], event: str) -> list[logging.LogRecord]:
+    return [r for r in records if getattr(r, "event", "") == event]
+
+
+PRIVATE_FEED = "https://user:hunter2@feeds.example.com/private/rss?token=s3cr3t&utm_x=1#top"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (PRIVATE_FEED, "https://feeds.example.com/private/rss"),
+        ("https://example.com/feed", "https://example.com/feed"),  # 가릴 것이 없으면 그대로
+        ("https://example.com?key=abc", "https://example.com"),
+        ("HTTP://Example.com/a#frag", "HTTP://Example.com/a"),
+        # 오류 문구 안의 URL — 앞의 것도, 따옴표로 인용된 것도
+        (
+            "https://h/f?token=abc: HTTPStatusError(\"Client error '401' for url "
+            "'https://h/f?token=abc'\")",
+            "https://h/f: HTTPStatusError(\"Client error '401' for url 'https://h/f'\")",
+        ),
+        ("not a feed document (120 bytes)", "not a feed document (120 bytes)"),
+        ("is this ok? #1", "is this ok? #1"),  # URL 밖의 ?·#는 건드리지 않는다
+    ],
+)
+def test_redact_urls_drops_userinfo_query_and_fragment(text: str, expected: str) -> None:
+    assert collect_pipeline.redact_urls(text) == expected
+
+
+async def _collect_one_feed(monkeypatch, fetch, *, max_tries: int = 3) -> list[float]:
+    """PRIVATE_FEED 하나를 가진 소스 7번을 수집한다. 백오프로 기다린 값 목록을 돌려준다."""
+
+    async def one_feed(session):
+        return [SimpleNamespace(source_id=7, feed_url=PRIVATE_FEED)]
+
+    monkeypatch.setattr(collect_pipeline, "list_source_feeds", one_feed)
+    monkeypatch.setattr(collect_pipeline, "SqlContentSink", lambda session: FakeSink())
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    await collect_pipeline.collect_all_sources(
+        _FakeSession(),  # type: ignore[arg-type]
+        fetch=fetch,
+        max_tries=max_tries,
+        sleep=sleep,
+    )
+    return slept
+
+
+async def test_failed_source_log_has_no_token_in_url_or_error(monkeypatch, collect_log):
+    async def fetch(url: str) -> bytes:
+        # app/collect/rss.py가 만드는 문구 모양: URL로 시작하고 httpx 오류가 URL을 또 인용한다
+        raise FeedUrlError(f"{url}: HTTPStatusError(\"401 for url '{url}'\")")
+
+    await _collect_one_feed(monkeypatch, fetch)
+
+    [record] = _collect_events(collect_log, "collect_source_failed")
+    assert record.source_id == 7  # 어느 소스인지는 id로 안다
+    assert record.url == "https://feeds.example.com/private/rss"
+    assert record.attempts == 1
+    logged = repr(record.__dict__)
+    assert "s3cr3t" not in logged and "hunter2" not in logged
+    assert "401" in record.error  # 원인은 남는다
+
+
+async def test_store_failure_log_redacts_the_url(monkeypatch, collect_log):
+    async def collect_source(*, source_id, feed_url, fetch, sink):
+        raise DBAPIError("INSERT ...", {}, Exception("value too long"))
+
+    monkeypatch.setattr(collect_pipeline, "collect_source", collect_source)
+
+    async def fetch(url: str) -> bytes:
+        return SAMPLE_RSS
+
+    await _collect_one_feed(monkeypatch, fetch)
+
+    [record] = _collect_events(collect_log, "collect_source_store_failed")
+    assert (record.source_id, record.url) == (7, "https://feeds.example.com/private/rss")
+    assert "s3cr3t" not in repr(record.__dict__)
+
+
+async def test_each_source_logs_one_line_with_counts_attempts_and_duration(
+    monkeypatch, collect_log
+):
+    async def fetch(url: str) -> bytes:
+        return SAMPLE_RSS  # 유효 항목 2건
+
+    await _collect_one_feed(monkeypatch, fetch)
+
+    [record] = _collect_events(collect_log, "collect_source_done")
+    assert record.levelno == logging.INFO
+    assert (record.source_id, record.fetched, record.new, record.duplicate) == (7, 2, 2, 0)
+    assert record.attempts == 1
+    assert isinstance(record.duration_ms, int) and record.duration_ms >= 0
+    assert "s3cr3t" not in repr(record.__dict__)
+
+
+async def test_source_that_succeeds_after_retries_records_the_attempts(monkeypatch, collect_log):
+    # 두 번 실패하고 세 번째에 성공한 소스 — 결과 합계로는 한 번에 성공한 것과 구분되지 않는다
+    calls = 0
+
+    async def fetch(url: str) -> bytes:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise FeedFetchError("timeout")
+        return SAMPLE_RSS
+
+    slept = await _collect_one_feed(monkeypatch, fetch)
+
+    assert len(slept) == 2
+    [record] = _collect_events(collect_log, "collect_source_done")
+    assert record.attempts == 3
+    assert not _collect_events(collect_log, "collect_source_failed")  # 끝내 성공했다
+
+
+async def test_failed_source_reports_how_many_attempts_it_took(monkeypatch, collect_log):
+    async def fetch(url: str) -> bytes:
+        raise FeedFetchError("timeout")
+
+    await _collect_one_feed(monkeypatch, fetch)
+
+    [record] = _collect_events(collect_log, "collect_source_failed")
+    assert record.attempts == 3
+    assert not _collect_events(collect_log, "collect_source_done")
+
+
 # --- collect orchestration -------------------------------------------------
 
 

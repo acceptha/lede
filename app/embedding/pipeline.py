@@ -21,7 +21,8 @@ Arq는 시간 초과된 잡을 재시도하지 않는다. 남은 요약은 다�
 """
 
 import logging
-from dataclasses import asdict, dataclass
+import time
+from dataclasses import asdict, dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,6 +40,11 @@ EMBED_BATCH = 16
 class EmbedResult:
     embedded: int  # 임베딩을 저장한 요약 수
     failed_batches: int  # provider 실패·차원 불일치로 건너뛴 배치 수
+    # provider를 부른 횟수와 그 지연의 합(실패한 호출 포함). 여기서 잰 벽시계 시간이다 —
+    # 임베딩 단계가 잡의 시간 예산(job_timeout)을 얼마나 썼는지를 단계 결과에서 읽는다.
+    # compare=False: 지연은 실행마다 다르므로 "결과가 같은가"(==)는 위 두 값만 본다.
+    embed_calls: int = field(default=0, compare=False)
+    embed_latency_ms: int = field(default=0, compare=False)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -55,16 +61,20 @@ async def embed_pending_summaries(
     기본값이 있으면 호출부가 인자를 빠뜨려도 조용히 "전부"로 돌아간다(이번에 고친 문제).
     None은 "제한 없음"을 명시적으로 고르는 값이다.
     """
-    embedded = failed_batches = 0
+    embedded = failed_batches = calls = latency_ms = 0
     repo = EmbeddingRepository(session)
     rows = await repo.select_needs_embedding(limit=batch_limit)
     await session.commit()  # 읽기 트랜잭션을 닫는다 — provider 대기 동안 열어두지 않음
 
     for start in range(0, len(rows), batch_size):
         batch = rows[start : start + batch_size]
+        calls += 1
+        started = time.perf_counter()
         try:
             vectors = await provider.embed([r.summary for r in batch])
         except EmbeddingError as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            latency_ms += elapsed_ms
             # 건수만 세면 "왜 실패했는지"가 어디에도 남지 않는다(예: 모델을 내려받지 않아
             # 배치마다 404). 요약 본문은 싣지 않는다 — 어느 배치인지와 오류 문구만.
             logger.warning(
@@ -75,11 +85,15 @@ async def embed_pending_summaries(
                     "batch_size": len(batch),
                     "first_summary_id": batch[0].id,
                     "last_summary_id": batch[-1].id,
+                    # 실패한 호출은 provider가 사용량 줄을 남기지 않는다 — 걸린 시간은 여기
+                    # 한 군데뿐이다(타임아웃 60초가 몇 번 쌓였는지)
+                    "latency_ms": elapsed_ms,
                     "error": str(exc)[:500],
                 },
             )
             failed_batches += 1
             continue
+        latency_ms += int((time.perf_counter() - started) * 1000)
         if any(len(vector) != EMBEDDING_DIM for vector in vectors):
             logger.error(
                 "embedding_dim_mismatch",
@@ -97,4 +111,9 @@ async def embed_pending_summaries(
         )
         await session.commit()
         embedded += len(batch)
-    return EmbedResult(embedded=embedded, failed_batches=failed_batches)
+    return EmbedResult(
+        embedded=embedded,
+        failed_batches=failed_batches,
+        embed_calls=calls,
+        embed_latency_ms=latency_ms,
+    )
