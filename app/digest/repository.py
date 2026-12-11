@@ -1,7 +1,8 @@
 """다이제스트 후보 조회·저장·발송 상태 — idempotency를 DB로 보장 (DESIGN §5).
 
 - select_*_candidates: 요약이 있고, 아직 어떤 다이제스트에도 안 담겼고, 후보 기간 안의 글
-- lock_user: 유저별 트랜잭션 락. 다이제스트 작업(선정·발송)을 유저 단위로 한 줄로 세운다
+- lock_user: 유저별 트랜잭션 락. 다이제스트 작업(선정·발송)을 유저 단위로 한 줄로 세운다.
+  기다리는 시간에 상한이 있고, 넘으면 False를 돌려준다
 - get_by_date: 그날 다이제스트 존재 여부 ((user_id, digest_date) UNIQUE)
 - list_pending_dates: 발송하지 못하고 남은 이전 날짜의 다이제스트
 - mark_sent: pending → sent 전이(조건부 UPDATE). 이미 sent면 바꾸지 않고 False
@@ -12,6 +13,7 @@
 같은 DB 상태에서 같은 목록이 나와야 로그·디버깅·테스트가 재현된다.
 """
 
+import asyncio
 from datetime import date, datetime
 from typing import cast
 
@@ -26,6 +28,11 @@ from app.scoring.service import Candidate, EmbeddedCandidate, Selection
 # 쓴다 — 두 번째 인자가 user_id다. advisory lock은 DB 전체에서 숫자만으로 구분되므로,
 # 다른 용도의 락과 겹치지 않게 용도마다 고정된 네임스페이스를 둔다.
 _DIGEST_LOCK_NAMESPACE = 0x64677374
+
+# 락을 다시 시도하는 간격(초). 락은 다른 실행의 발송이 끝날 때 풀리고 그 발송이 초 단위라,
+# 0.25초면 풀린 뒤 늦어도 그만큼 뒤에 잡는다. 시도 한 번은 왕복 1회(ms 미만)여서 대기
+# 상한(기본 60초)을 다 써도 240회다.
+_LOCK_POLL_SECONDS = 0.25
 
 
 def _is_candidate(since: datetime) -> ColumnElement[bool]:
@@ -89,21 +96,40 @@ class DigestRepository:
             for cid, emb, pa in rows
         ]
 
-    async def lock_user(self, *, user_id: int) -> None:
-        """이 유저의 다이제스트 작업 락을 잡는다. 다른 트랜잭션이 잡고 있으면 풀릴 때까지 기다린다.
+    async def lock_user(self, *, user_id: int, timeout: float) -> bool:
+        """이 유저의 다이제스트 작업 락을 잡는다. timeout초 안에 못 잡으면 False.
 
-        트랜잭션 범위 락(pg_advisory_xact_lock)이라 커밋·롤백·연결 종료 때 저절로 풀린다 —
+        트랜잭션 범위 락(pg_try_advisory_xact_lock)이라 커밋·롤백·연결 종료 때 저절로 풀린다 —
         프로세스가 죽어도 락이 남지 않고, 풀어 주는 코드를 빠뜨릴 수도 없다. 대신 커밋하면
         풀리므로, 커밋 뒤에 작업을 이어 가려면 다시 잡아야 한다.
+
+        기다리는 문(pg_advisory_xact_lock) 대신 try를 되풀이하는 이유:
+        - 기다리는 문에는 끝이 없다. 락을 쥔 실행이 멈추면 잡 타임아웃(1,800초)까지 기다린다.
+        - 그 문에 SET LOCAL lock_timeout을 거는 방법도 있지만, 대기 상한(발송 한 번보다 길어야
+          한다)이 문 실행 상한(DB_STATEMENT_TIMEOUT_SECONDS, 서버·드라이버 양쪽)보다 길어
+          그 둘도 이 문에서만 풀어 줘야 하고, 상한을 넘기면 트랜잭션이 오류 상태가 된다.
+        - try는 바로 돌아오는 문이라 어느 상한과도 얽히지 않고, 실패해도 트랜잭션이 멀쩡하다.
+        대가는 순서다: 기다리는 쪽이 여럿이면 먼저 온 쪽이 먼저 잡는다는 보장이 없다.
+        유저당 하루 한 통이라 기다리는 쪽은 많아야 하나둘이고, 누가 먼저든 결과는 같다
+        (락을 잡은 뒤 상태를 다시 읽는다).
 
         digests 행에 SELECT ... FOR UPDATE를 거는 방식을 쓰지 않은 이유: 행 락은 이미 있는
         행에만 걸린다. (1) 그날 다이제스트가 아직 없을 때 겹친 두 빌드(둘 다 "없음"을 보고
         INSERT → 한쪽이 UNIQUE 위반)와 (2) 날짜가 다른 두 빌드(서로 다른 행이라 락이 겹치지
         않고, 상대의 커밋 전 digest_items를 못 봐 같은 글을 둘 다 고른다)를 막지 못한다.
         """
-        await self._session.execute(
-            select(func.pg_advisory_xact_lock(_DIGEST_LOCK_NAMESPACE, user_id))
-        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            acquired = await self._session.scalar(
+                select(func.pg_try_advisory_xact_lock(_DIGEST_LOCK_NAMESPACE, user_id))
+            )
+            if acquired:
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(_LOCK_POLL_SECONDS, remaining))
 
     async def get_by_date(self, *, user_id: int, digest_date: date) -> Digest | None:
         """그날 다이제스트. 락을 잡은 뒤 "지금 DB의 상태"를 다시 확인하는 데 쓴다.

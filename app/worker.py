@@ -45,7 +45,7 @@ from app.collect.pipeline import collect_all_sources
 from app.collect.rss import DEFAULT_TIMEOUT, fetch_feed
 from app.config import Settings, get_settings
 from app.db.session import SessionFactory, dispose_engine
-from app.digest.pipeline import build_and_send
+from app.digest.pipeline import DigestLockTimeoutError, build_and_send
 from app.email.factory import get_email_sender
 from app.email.sender import EmailError
 from app.embedding.factory import get_embedding_provider
@@ -53,7 +53,7 @@ from app.embedding.pipeline import embed_pending_summaries
 from app.embedding.provider import EmbeddingError
 from app.llm.factory import get_provider
 from app.logging_config import setup_logging
-from app.retry import deterministic_backoff, full_jitter
+from app.retry import deterministic_backoff, rate_limit_delay
 from app.scoring.strategy import uses_embedding
 from app.summarize.pipeline import summarize_pending_contents
 
@@ -114,6 +114,13 @@ async def summarize_pending(ctx: dict) -> dict:
     429를 만나면 full jitter로 잡을 재시도한다. 마지막 시도에서는 재시도하지 않고
     결과를 돌려준다 — 남은 글은 다음 실행이 처리하고, run_pipeline은 이미 요약된
     글로 다이제스트까지 진행한다(429가 그날 발송을 막지 않음).
+
+    대기 시간은 rate_limit_delay가 정한다: 서버가 429에 실어 준 retry-after(있으면)를
+    하한으로 깔고 그 위에 full jitter를 더한다(app/retry.py).
+
+    설정·인증 문제(config_error)는 재시도하지 않는다 — 몇 분 뒤에 다시 돌아도 같은 답이
+    온다. 본체가 오류 로그를 남기고 결과에 표시해 돌려주며, 그날 다이제스트는 이미 요약된
+    글로 나간다.
     """
     settings = _settings(ctx)
     async with ctx["session_factory"]() as session:
@@ -129,7 +136,22 @@ async def summarize_pending(ctx: dict) -> dict:
             now=datetime.now(UTC),
         )
     if result.rate_limited and _job_try(ctx) < MAX_TRIES:
-        raise Retry(defer=full_jitter(_job_try(ctx)))
+        defer = rate_limit_delay(_job_try(ctx), result.retry_after)
+        # 재시도 사실과 대기 시간을 남긴다 — Arq의 재시도 로그에는 "왜"와 서버가 준
+        # retry-after가 없다. 실제 대기 분포를 봐야 jitter 기준값을 조정할 수 있다.
+        logger.warning(
+            "summarize_retry_scheduled",
+            extra={
+                "event": "summarize_retry_scheduled",
+                "job_try": _job_try(ctx),
+                "max_tries": MAX_TRIES,
+                "defer_seconds": round(defer, 3),
+                "retry_after": result.retry_after,
+                "summarized": result.summarized,
+                "deferred": result.deferred,
+            },
+        )
+        raise Retry(defer=defer)
     return result.as_dict()
 
 
@@ -180,10 +202,26 @@ async def build_and_send_digest(ctx: dict, digest_date: str | None = None) -> di
                 embedding_provider=ctx["embedding_provider"],
                 top_n=settings.digest_top_n,
                 candidate_days=settings.digest_candidate_days,
+                lock_timeout_seconds=settings.digest_lock_timeout_seconds,
             )
-        except (EmailError, EmbeddingError):
+        # 락 대기 초과도 "나중에 다시 하면 될 일"이라 발송 실패와 같은 백오프로 미룬다
+        except (EmailError, EmbeddingError, DigestLockTimeoutError) as exc:
             if _job_try(ctx) < MAX_TRIES:
-                raise Retry(defer=deterministic_backoff(_job_try(ctx))) from None
+                defer = deterministic_backoff(_job_try(ctx))
+                # Retry로 바꾸면서 원인 사슬을 끊으므로(from None) 여기서 적지 않으면 1~3번째
+                # 시도의 오류 문구는 어디에도 남지 않는다 — 마지막 시도의 예외만 Arq에 보인다.
+                logger.warning(
+                    "digest_retry_scheduled",
+                    extra={
+                        "event": "digest_retry_scheduled",
+                        "digest_date": target.isoformat(),
+                        "job_try": _job_try(ctx),
+                        "max_tries": MAX_TRIES,
+                        "defer_seconds": defer,
+                        "error": f"{type(exc).__name__}: {exc}"[:500],
+                    },
+                )
+                raise Retry(defer=defer) from None
             raise
     return result.as_dict()
 
@@ -323,6 +361,9 @@ async def startup(ctx: dict) -> None:
     settings = get_settings()
     ctx["settings"] = settings  # 잡은 설정을 여기서만 꺼낸다 (_settings)
     ctx["session_factory"] = SessionFactory
+    # 고른 공급자에 필요한 설정(API 키·서버 주소·모델 이름)이 없으면 여기서 LLMConfigError로
+    # 기동이 멈춘다(app/llm/factory.py). 첫 요약 잡에서 알아보기 어려운 오류로 죽는 것보다
+    # 워커가 뜨지 않는 편이 빨리 드러난다 — compose에서는 컨테이너가 재시작을 반복한다.
     ctx["llm_provider"] = get_provider(settings)
     ctx["embedding_provider"] = get_embedding_provider(settings)
     ctx["email_sender"] = get_email_sender(settings)
@@ -360,11 +401,22 @@ class WorkerSettings:
         summarize_pending,
         embed_pending,
         DIGEST_JOB,
-        run_pipeline,
+        # run_pipeline만 결과를 24시간(86,400초) 남긴다 — 워커 기본값은 1시간이다.
+        # 스케줄 실행의 job id는 날짜에서 나오고(pipeline:<날짜>), Arq는 결과가 남아 있는
+        # 동안 같은 id를 다시 받지 않는다. 스케줄러는 다시 뜰 때마다 오늘 분을 한 번 더
+        # 걸므로(기동 시 따라잡기), 결과가 1시간 만에 사라지면 오후의 재시작·배포가 이미
+        # 끝난 파이프라인을 또 돌린다. 다시 돌아도 데이터는 안전하지만 피드를 또 긁고 LLM을
+        # 더 부를 수 있다. 근거와 "두 번 걸리면?"은 app/scheduler.py pipeline_job_id 주석.
+        func(run_pipeline, keep_result=86_400),
     ]
     on_startup = startup
     on_shutdown = shutdown
     max_tries = MAX_TRIES
     job_timeout = JOB_TIMEOUT_SECONDS  # 근거는 상수 정의 쪽 주석
+    # 워커가 Redis에 "살아 있다" 표시(health check 키)를 다시 쓰는 주기(초). Arq 기본은
+    # 3,600초인데, 키의 만료가 주기 + 1초라 그대로 두면 죽은 워커가 최대 1시간 동안 건강해
+    # 보인다. compose의 worker healthcheck(`arq --check`)가 이 키를 읽는다 — 60초면
+    # 워커(폴링 루프)가 멈춘 지 약 1분 뒤부터 검사가 실패한다. 비용은 분당 Redis 쓰기 한 번.
+    health_check_interval = 60
     # Arq는 클래스 속성을 워커 기동 전에 읽는다(ctx가 생기기 전) — 여기만 설정을 직접 읽는다.
     redis_settings = RedisSettings.from_dsn(str(get_settings().redis_url))

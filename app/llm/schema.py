@@ -9,7 +9,8 @@
 거부되어 그 글은 결국 park된다. 그래서:
 
 - 고쳐서 받는 것: 줄 안의 개행(쪼갠다), 빈 줄·폭 없는 문자(버린다), 3줄 초과(앞 3줄만),
-  지나치게 긴 줄(자른다), 키워드 표기·중복(정규화), 키워드 과다(앞 8개만)
+  지나치게 긴 줄(자른다), 키워드 표기·중복(정규화), 키워드 과다(앞 8개만),
+  저장할 수 없는 문자(NUL·짝 없는 서로게이트 — 지운다)
 - 거부하는 것: 남는 요약 줄이 0개, 남는 키워드가 0개
 
 keywords는 여기서 정규화된다(app/keywords.py — user_interests와 같은 함수, CLAUDE.md
@@ -17,9 +18,18 @@ keywords는 여기서 정규화된다(app/keywords.py — user_interests와 같�
 두어도 결과가 같다.
 """
 
+import re
+from typing import Any
+
 from pydantic import BaseModel, Field, field_validator
 
 from app.keywords import normalize_keywords, remove_zero_width
+
+# Postgres가 받지 못하는 문자: NUL(U+0000)은 text·jsonb 어디에도 넣을 수 없고, 짝 없는
+# 서로게이트(U+D800~DFFF)는 UTF-8로 인코딩되지 않는다. JSON 이스케이프(`\u0000`,
+# `\ud83d`)로는 적을 수 있어서 모델 출력에 섞여 들어온다. 통과시키면 INSERT가 실패하는데,
+# 대기 글은 id 순으로 읽으므로 같은 글이 매 실행의 맨 앞에서 같은 오류를 낸다.
+_UNSTORABLE_RE = re.compile("[\x00\ud800-\udfff]")
 
 # 요약 줄 수 상한. 프롬프트는 3줄을 요청한다(PROJECT_PLAN §2.2 "3줄 요약"). 1~2줄은 받는다 —
 # 본문이 두 문장뿐인 글에 3줄을 강제하면 모델이 내용을 지어내거나, 거부되어 park된다.
@@ -54,6 +64,19 @@ class LLMSummary(BaseModel):
             f"1~{MAX_KEYWORDS}개를 받는다({MAX_KEYWORDS}개를 넘으면 앞에서부터 남긴다)"
         ),
     )
+
+    @field_validator("summary_lines", "keywords", mode="before")
+    @classmethod
+    def _drop_unstorable(cls, value: Any) -> Any:
+        """저장할 수 없는 문자를 타입 검증보다 먼저 지운다 (거부하지 않고 고친다).
+
+        mode="before"인 이유: 짝 없는 서로게이트가 든 문자열은 pydantic의 str 검증에서
+        거부된다. 지우면 온전한 요약인데 문자 하나 때문에 글이 park되는 것을 막는다.
+        문자열 목록이 아닌 입력은 건드리지 않고 넘긴다 — 타입 오류는 뒤의 검증이 알린다.
+        """
+        if not isinstance(value, list):
+            return value
+        return [_UNSTORABLE_RE.sub("", item) if isinstance(item, str) else item for item in value]
 
     @field_validator("summary_lines")
     @classmethod

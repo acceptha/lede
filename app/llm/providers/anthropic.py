@@ -4,6 +4,9 @@
 - 강제 tool use로 구조화 출력(summary_lines/keywords) → block.input(dict) 검증
 - thinking 미사용(요약은 단순 작업 → 비용↓; Haiku는 effort/adaptive 미지원)
 - max_retries=0 → 429를 LLMRateLimitError로 띄워 워커가 full jitter로 재시도 (DESIGN §5)
+- 오류는 "누구 탓인가"로 나눈다(app/llm/provider.py): 글 탓(400·413·422·잘못된 출력)만
+  dead-letter로 가고, 인증·설정 문제(401·403·404)는 LLMConfigError로 실행을 즉시 접는다
+- 자격 증명이 없으면 생성 시점(워커 기동)에 읽을 수 있는 오류로 멈춘다
 - 타임아웃 명시(읽기 60초) → 응답 없는 호출이 잡 타임아웃보다 먼저 일시 장애로 끝난다
 - usage(토큰)·추정 비용을 구조화 로깅 → README의 "측정된 숫자" 근거
 """
@@ -14,8 +17,9 @@ from typing import Any
 import anthropic
 from anthropic import AsyncAnthropic
 from anthropic.types import MessageParam, TextBlockParam, ToolChoiceToolParam, ToolParam
+from pydantic import ValidationError
 
-from app.llm.provider import LLMError, LLMRateLimitError, LLMTransientError
+from app.llm.provider import LLMConfigError, LLMError, LLMTransientError, classify_status
 from app.llm.schema import LLMSummary
 
 logger = logging.getLogger("lede.llm.anthropic")
@@ -72,19 +76,45 @@ _SYSTEM = (
 
 
 def _to_llm_error(exc: Exception) -> LLMError:
-    """SDK 예외 → 파이프라인 예외 (분류 기준은 app/llm/provider.py).
+    """SDK 예외 → 파이프라인 예외 (분류표는 app/llm/provider.py classify_status).
 
-    429 → LLMRateLimitError, 연결 실패·타임아웃·5xx → LLMTransientError,
-    그 외(400 등 요청 자체의 문제) → LLMError.
+    연결 실패·타임아웃 → LLMTransientError. HTTP 상태가 있는 오류는 공통 분류표를 따른다:
+    429 → LLMRateLimitError(retry-after 포함), 408·409·5xx → LLMTransientError,
+    400·413·422 → LLMError(dead-letter), 401·403·404 등 → LLMConfigError.
+    상태가 없는 그 밖의 SDK 오류(응답 해석 실패 등)는 이 응답의 문제라 LLMError로 둔다.
     """
-    if isinstance(exc, anthropic.RateLimitError):
-        return LLMRateLimitError(str(exc))
+    message = f"{type(exc).__name__}: {exc}"
     # APITimeoutError는 APIConnectionError의 하위 클래스라 함께 잡힌다
     if isinstance(exc, anthropic.APIConnectionError):
-        return LLMTransientError(f"{type(exc).__name__}: {exc}")
-    if isinstance(exc, anthropic.APIStatusError) and exc.status_code >= 500:
-        return LLMTransientError(f"{type(exc).__name__}: {exc}")
-    return LLMError(f"{type(exc).__name__}: {exc}")
+        return LLMTransientError(message)
+    if isinstance(exc, anthropic.APIStatusError):
+        headers = exc.response.headers
+        # 서버가 "다시 보내도 된다"고 명시한 경우(SDK `_should_retry`가 가장 먼저 보는 비표준
+        # 헤더). 상태 코드가 무엇이든 글 탓이 아니라는 뜻이므로 일시 장애로 둔다. 429는
+        # 분류표가 retry-after까지 챙기므로 그쪽에 맡긴다.
+        if exc.status_code != 429 and headers.get("x-should-retry") == "true":
+            return LLMTransientError(message)
+        return classify_status(exc.status_code, message, headers=headers)
+    return LLMError(message)
+
+
+def _require_credentials(client: AsyncAnthropic) -> None:
+    """자격 증명이 하나도 없으면 여기서 읽을 수 있는 오류로 멈춘다 (워커 기동 시점).
+
+    키가 없어도 SDK는 client 생성에서 실패하지 않고, 첫 호출에서 TypeError("Could not
+    resolve authentication method…")를 낸다. 그건 anthropic.APIError가 아니라서 요약
+    잡이 매일 알아보기 어려운 오류로 죽는다. SDK가 실제로 인정하는 출처(ANTHROPIC_API_KEY,
+    ANTHROPIC_AUTH_TOKEN, 프로필·페더레이션 자격 증명)를 SDK가 해석한 결과로 확인한다 —
+    환경변수 이름을 여기서 다시 나열하면 SDK와 어긋날 수 있다.
+    """
+    resolved = (client.api_key, client.auth_token, getattr(client, "credentials", None))
+    if all(value is None for value in resolved):
+        raise LLMConfigError(
+            "LLM_PROVIDER=anthropic인데 Anthropic 자격 증명이 없습니다. 환경변수 "
+            "ANTHROPIC_API_KEY를 설정하세요. SDK는 프로세스 환경에서 읽습니다 — docker compose는 "
+            ".env를 컨테이너 환경으로 넘겨 주지만, 로컬에서 워커를 직접 띄울 때는 셸에 export해야 "
+            "합니다. 키 없이 돌리려면 LLM_PROVIDER=fake 또는 ollama."
+        )
 
 
 class AnthropicProvider:
@@ -95,9 +125,10 @@ class AnthropicProvider:
         # 재시도는 워커가 full jitter로 담당 → SDK 자동 재시도는 끔.
         # client는 테스트용 주입구다 — 가짜 객체를 넣어 네트워크·키 없이 summarize() 본체를
         # 검증한다. 직접 넣는 경우 max_retries=0은 넣는 쪽 책임이다(운영 경로는 None).
-        self._client = (
-            client if client is not None else AsyncAnthropic(max_retries=0, timeout=_TIMEOUT)
-        )
+        if client is None:
+            client = AsyncAnthropic(max_retries=0, timeout=_TIMEOUT)
+            _require_credentials(client)
+        self._client = client
 
     async def summarize(self, *, title: str, body: str) -> LLMSummary:
         # SDK의 TypedDict로 타입을 밝혀 둔다 — 키 이름을 틀리면 mypy가 잡는다
@@ -131,9 +162,11 @@ class AnthropicProvider:
         block = next((b for b in resp.content if b.type == "tool_use"), None)
         if block is None:
             raise LLMError(f"no tool_use block (stop_reason={resp.stop_reason})")
+        # ValidationError만 잡는다 — "출력이 스키마에 안 맞는다"만 글의 실패다. except Exception
+        # 이면 검증 함수의 버그(TypeError 등)까지 dead-letter에 쌓여 글이 park되고 버그는 묻힌다.
         try:
             return LLMSummary.model_validate(block.input)
-        except Exception as exc:
+        except ValidationError as exc:
             raise LLMError(f"invalid structured output: {exc}") from exc
 
     async def aclose(self) -> None:

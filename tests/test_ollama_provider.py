@@ -15,8 +15,11 @@ from collections.abc import Callable
 import httpx
 import pytest
 
-from app.llm.provider import LLMError, LLMRateLimitError, LLMTransientError
+from app.config import Settings
+from app.llm.factory import get_provider
+from app.llm.provider import LLMConfigError, LLMError, LLMRateLimitError, LLMTransientError
 from app.llm.providers.ollama import OllamaProvider, _parse_response, _to_llm_error
+from app.llm.schema import LLMSummary
 
 
 def test_parses_valid_response():
@@ -87,8 +90,33 @@ def test_unavailable_server_is_transient(exc):
     assert not isinstance(mapped, LLMRateLimitError)
 
 
+# 분류표: 상태 코드 → 예외 유형 (DESIGN §5 "LLM 오류 분류", Anthropic provider와 같은 표).
+# 유형은 "정확히 그 클래스"로 본다 — 하위 클래스 관계 때문에 isinstance로는 서로 바뀌어도
+# 통과한다.
+STATUS_TABLE = [
+    (400, LLMError),  # 글 때문에 거부 → dead-letter
+    (413, LLMError),
+    (422, LLMError),
+    (404, LLMConfigError),  # 모델을 내려받지 않았거나 이름 오타 — 글 탓이 아니다
+    (401, LLMConfigError),  # 앞단 프록시의 인증
+    (403, LLMConfigError),
+    (405, LLMConfigError),
+    (408, LLMTransientError),
+    (409, LLMTransientError),
+    (500, LLMTransientError),
+    (502, LLMTransientError),
+    (503, LLMTransientError),
+    (429, LLMRateLimitError),
+]
+
+
+@pytest.mark.parametrize(("status", "expected"), STATUS_TABLE)
+def test_status_code_classification(status, expected):
+    assert type(_to_llm_error(_status_error(status))) is expected
+
+
 def test_rejected_request_is_permanent():
-    mapped = _to_llm_error(_status_error(404))  # 예: 모델 이름 오타
+    mapped = _to_llm_error(_status_error(400))
     assert isinstance(mapped, LLMError)
     assert not isinstance(mapped, LLMTransientError)
 
@@ -195,13 +223,74 @@ async def test_summarize_connection_failure_is_transient(exc_type):
     assert not isinstance(excinfo.value, LLMRateLimitError)
 
 
-async def test_summarize_404_is_permanent_error():
-    await _raises_permanent(lambda request: httpx.Response(404, json={"error": "no model"}))
+async def test_summarize_404_is_config_error_and_names_the_cause():
+    # 모델을 내려받지 않은 Ollama의 실제 응답 모양. 예전에는 영구 오류라 사흘 뒤 밀린 글이
+    # 전부 park됐다. 오류 문구에 서버가 준 원인이 실려야 무엇을 고칠지 알 수 있다.
+    body = {"error": "model 'exaone3.5:2.4b' not found, try pulling it first"}
+    with pytest.raises(LLMConfigError) as excinfo:
+        await _summarize(lambda request: httpx.Response(404, json=body))
+    assert "404" in str(excinfo.value)
+    assert "try pulling it first" in str(excinfo.value)
+
+
+async def test_summarize_400_is_permanent_error():
+    await _raises_permanent(lambda request: httpx.Response(400, json={"error": "bad"}))
 
 
 async def test_summarize_429_raises_rate_limit():
-    with pytest.raises(LLMRateLimitError):
+    with pytest.raises(LLMRateLimitError) as excinfo:
         await _summarize(lambda request: httpx.Response(429, text="slow down"))
+    assert excinfo.value.retry_after is None  # 헤더가 없으면 "모름"
+
+
+async def test_summarize_429_carries_retry_after():
+    # 앞단 게이트웨이가 준 retry-after를 예외에 실어 올린다 → 잡이 재시도 하한으로 쓴다
+    with pytest.raises(LLMRateLimitError) as excinfo:
+        await _summarize(lambda request: httpx.Response(429, headers={"Retry-After": "42"}))
+    assert excinfo.value.retry_after == 42.0
+
+
+async def test_summarize_non_string_content_is_permanent_error():
+    # content가 문자열이 아니면 model_validate_json이 TypeError를 낸다 — 좁힌 except
+    # (ValidationError)에 걸리지 않으므로 그 전에 모양 오류로 바꿔야 한다
+    await _raises_permanent(
+        lambda request: httpx.Response(200, json={"message": {"content": {"a": 1}}})
+    )
+
+
+async def test_summarize_does_not_turn_a_validator_bug_into_a_dead_letter(monkeypatch):
+    # 검증 중 ValidationError가 아닌 예외는 우리 코드의 버그다 → LLMError로 감싸지 않는다
+    def buggy(value):
+        raise RuntimeError("validator bug")
+
+    monkeypatch.setattr(LLMSummary, "model_validate_json", buggy)
+    with pytest.raises(RuntimeError, match="validator bug"):
+        await _summarize(lambda request: httpx.Response(200, json=_OK_BODY))
+
+
+# --- 필요한 설정이 없으면 기동 시점(factory)에 멈춘다 ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("overrides", "names"),
+    [
+        ({"ollama_base_url": ""}, "OLLAMA_BASE_URL"),
+        ({"ollama_base_url": "localhost:11434"}, "OLLAMA_BASE_URL"),  # 스킴 빠짐
+        ({"ollama_model": ""}, "OLLAMA_MODEL"),
+        ({"ollama_model": "  "}, "OLLAMA_MODEL"),
+    ],
+)
+def test_factory_rejects_missing_ollama_settings(overrides, names):
+    # 워커 startup이 부르는 경로. 빈 값이 통과하면 첫 호출에서 httpx의 URL 오류나 서버의
+    # 400(글 탓으로 분류 → park)으로 드러난다.
+    with pytest.raises(LLMConfigError, match=names):
+        get_provider(Settings(_env_file=None, llm_provider="ollama", **overrides))
+
+
+async def test_factory_builds_ollama_provider_with_valid_settings():
+    provider = get_provider(Settings(_env_file=None, llm_provider="ollama"))
+    assert isinstance(provider, OllamaProvider)
+    await provider.aclose()  # 요청은 보내지 않는다
 
 
 async def test_summarize_tolerates_odd_usage_fields():

@@ -64,7 +64,20 @@ async def embed_pending_summaries(
         batch = rows[start : start + batch_size]
         try:
             vectors = await provider.embed([r.summary for r in batch])
-        except EmbeddingError:
+        except EmbeddingError as exc:
+            # 건수만 세면 "왜 실패했는지"가 어디에도 남지 않는다(예: 모델을 내려받지 않아
+            # 배치마다 404). 요약 본문은 싣지 않는다 — 어느 배치인지와 오류 문구만.
+            logger.warning(
+                "embedding_batch_failed",
+                extra={
+                    "event": "embedding_batch_failed",
+                    "batch_start": start,
+                    "batch_size": len(batch),
+                    "first_summary_id": batch[0].id,
+                    "last_summary_id": batch[-1].id,
+                    "error": str(exc)[:500],
+                },
+            )
             failed_batches += 1
             continue
         if any(len(vector) != EMBEDDING_DIM for vector in vectors):

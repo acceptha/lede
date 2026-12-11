@@ -194,3 +194,50 @@ def test_extra_fields_are_ignored():
     )
     assert summary.model_dump() == {"summary_lines": ["x"], "keywords": ["a"]}
     assert not hasattr(summary, "reading_time")
+
+
+# --- 저장할 수 없는 문자 (NUL·짝 없는 서로게이트) --------------------------------
+# Postgres는 NUL을 text·jsonb에 넣지 못하고, 짝 없는 서로게이트는 UTF-8로 인코딩되지 않는다.
+# 통과시키면 요약 INSERT가 실패한다 — 지우면 온전한 요약이므로 거부하지 않고 고친다.
+
+
+def test_nul_is_removed_from_lines_and_keywords():
+    summary = _summary(["첫\x00째 줄", "\x00둘째"], ["do\x00cker", "python"])
+    assert summary.summary_lines == ["첫째 줄", "둘째"]
+    assert summary.keywords == ["docker", "python"]
+
+
+def test_nul_written_as_a_json_escape_is_removed():
+    # Ollama 경로: 모델이 JSON 문자열 안에 \\u0000을 적으면 파싱 뒤 실제 NUL이 된다
+    summary = LLMSummary.model_validate_json(
+        '{"summary_lines": ["a\\u0000b"], "keywords": ["k\\u0000"]}'
+    )
+    assert summary.model_dump() == {"summary_lines": ["ab"], "keywords": ["k"]}
+
+
+def test_unpaired_surrogates_are_removed_instead_of_rejected():
+    # Anthropic 경로: tool input은 이미 파싱된 dict라 짝 없는 서로게이트가 str에 들어올 수
+    # 있다. pydantic의 str 검증은 그런 문자열을 거부하므로, 그 전에(mode="before") 지운다.
+    summary = LLMSummary.model_validate(
+        {"summary_lines": ["요약\ud83d 끝"], "keywords": ["docker\udc00"]}
+    )
+    assert summary.summary_lines == ["요약 끝"]
+    assert summary.keywords == ["docker"]
+    "\n".join(summary.summary_lines).encode("utf-8")  # 저장 가능한 문자열인지
+
+
+def test_valid_astral_characters_are_kept():
+    # 지우는 것은 "짝 없는" 서로게이트뿐이다. 정상 이모지(파이썬 str에서는 한 글자)는 남는다
+    assert _summary(["출시 🚀 완료"]).summary_lines == ["출시 🚀 완료"]
+
+
+def test_line_of_only_unstorable_characters_counts_as_empty():
+    with pytest.raises(ValidationError):
+        _summary(["\x00", "\x00\x00"])
+
+
+@pytest.mark.parametrize("bad", ["not a list", {"a": 1}, [1, 2], None])
+def test_non_string_lists_still_fail_validation(bad):
+    # 문자 정리는 타입 검증보다 먼저 돌지만, 타입 오류를 삼키거나 다른 예외로 바꾸지 않는다
+    with pytest.raises(ValidationError):
+        LLMSummary.model_validate({"summary_lines": bad, "keywords": ["k"]})
