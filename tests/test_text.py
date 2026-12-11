@@ -133,18 +133,21 @@ def test_adversarial_256kb_input_finishes_quickly(unit: str) -> None:
 
 @pytest.mark.parametrize("unit", _ADVERSARIAL_UNITS[:2])
 def test_time_grows_linearly_with_input_length(unit: str) -> None:
-    # 길이를 8배로 늘리면 선형은 시간이 약 8배, 제곱은 약 64배가 된다. 그 사이인 24배를
-    # 기준으로 삼는다. 4배·10배 기준이던 때는 선형(4배)과 기준(10배)의 간격이 2.5배뿐이라
-    # 공유 CI 러너의 잡음만으로 넘었다(실측 10.07배로 실패). 배수를 키워 선형과 제곱의
-    # 간격을 8배로 벌리고, 기준까지의 여유를 양쪽 3배 안팎으로 둔다.
+    # 길이를 16배로 늘리면 선형은 시간이 약 16배, 제곱은 약 256배가 된다. 기준은 100배.
+    #
+    # 배수를 크게 잡는 이유: 선형 알고리즘도 입력이 CPU 캐시를 벗어나면 바이트당 시간이
+    # 늘어난다. 공유 CI 러너에서 512 KB → 2 MB(4배)가 두 번 연속 10.0배로 재졌다 — 길이
+    # 비례보다 2.5배 느린 것이고, 4배·기준 10배이던 때는 그것만으로 실패했다(코드는 그대로).
+    # 16배면 그 효과를 다 얹어도 40배 안팎이라 기준까지 2.5배, 제곱(256배)은 기준의 2.5배
+    # 위다. 제곱 회귀를 잡는 일차 방어선은 위의 절대 시간 테스트이고, 이 테스트는 "느리지만
+    # 1초 안에는 끝나는" 초선형 회귀를 보는 보조다.
     # 한 번의 측정은 다른 프로세스에 밀려 튈 수 있으므로 여러 번 중 가장 빠른 값끼리
-    # 비교한다. 작은 쪽은 값이 작아 잡음에 더 민감하므로 더 많이 잰다. 크기는 측정값이
-    # 타이머 잡음보다 충분히 크도록 잡았다(512 KB에 약 0.03~0.1초).
-    small = unit * (512 * 1024 // len(unit))
-    large = small * 8
+    # 비교한다. 작은 쪽은 값이 작아 잡음에 더 민감하므로 더 많이 잰다.
+    small = unit * (256 * 1024 // len(unit))
+    large = small * 16
     fastest_small = min(_elapsed(small) for _ in range(5))
-    fastest_large = min(_elapsed(large) for _ in range(3))
-    assert fastest_large < fastest_small * 24
+    fastest_large = min(_elapsed(large) for _ in range(2))
+    assert fastest_large < fastest_small * 100
 
 
 def test_nested_lists_keep_each_item_on_its_own_line() -> None:
