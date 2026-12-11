@@ -290,30 +290,39 @@ GET arq:retry:<job_id>                # 시도 횟수 = ctx["job_try"]
 
 **기대 결과 (시점별)**
 
-| 시점 | `KEYS arq:*` 결과 | 계산되는 상태 |
+| 시점 | `run_pipeline` 잡의 키 | 계산되는 상태 |
 |---|---|---|
-| 넣은 직후 | `arq:queue`, `arq:job:<id>` | `queued` |
+| 넣은 직후 | `arq:queue`(ZSET 안에 id), `arq:job:<id>` | `queued` |
 | 실행 중 | + `arq:in-progress:<id>` | `in_progress` |
 | 완료 | `arq:result:<id>` 만 | `complete` |
-| 1시간 후 | (비어 있음) | `not_found` |
+| 24시간 후 | (없음) | `not_found` |
+
+같이 보이는 것들 (당황하지 말 것):
+- `arq:queue:health-check` — 워커가 60초마다 다시 쓰는 "살아 있다" 표시. 잡이 아니다.
+- `digest:<날짜>` — `run_pipeline`이 끝나면서 큐에 넣는 **다이제스트 잡**. 잠깐 `arq:job:digest:<날짜>`가 보였다가 사라지고, **결과 키는 남지 않는다**(`keep_result=0`으로 등록 — `app/worker.py`의 `DIGEST_JOB`). 발송 결과는 Redis가 아니라 `digests` 테이블과 워커 로그의 `digest_done` 줄에서 본다.
+- `run_pipeline`의 결과가 1시간(Arq 기본값)이 아니라 24시간 남는 것은 그렇게 등록했기 때문이다(`WorkerSettings.functions`의 `keep_result=86_400`).
 
 **배우는 것:** 상태는 **저장되지 않고 키 3개로 계산**된다. 아무도 상태를 "바꿔주지" 않는다.
 
 ---
 
-### 2-5. 스케줄러에서 `Event().wait()`를 지워보기 (5분)
+### 2-5. 스케줄러에서 "기다리는 줄"을 지워보기 (5분)
 
 **목표:** 프로세스를 살려두는 장치가 없으면 스케줄러가 즉사하는 것을 본다.
 
-`app/scheduler.py`의 마지막 줄을 임시로 주석 처리:
+`app/scheduler.py`의 `main()`에서 종료 신호를 기다리는 줄을 임시로 바꾼다(이미지에 복사된 코드가 아니라 로컬에서 실행한다):
 ```python
-    # await asyncio.Event().wait()  # 프로세스 유지
+    # code = await exit_code     # 종료 신호(또는 큐 등록 포기)가 올 때까지 여기서 기다린다
+    code = 0                     # ← 실습용: 기다리지 않고 바로 지나간다
 ```
 ```powershell
-docker-compose exec worker python -m app.scheduler
+docker-compose up -d redis
+$env:REDIS_URL = "redis://localhost:6379/0"      # host에서 닿는 주소 (.env의 값은 컨테이너 안 기준)
+$env:SCHEDULE_CATCH_UP = "false"                 # 실습 중 따라잡기가 파이프라인을 걸지 않게
+.venv\Scripts\python.exe -m app.scheduler
 ```
 
-**기대 결과:** `scheduler started: daily run_pipeline at 08:00 Asia/Seoul` 로그를 찍고
+**기대 결과:** JSON 로그에 `"msg": "scheduler_started"`(`"scheduled": "08:00"`, `"timezone": "Asia/Seoul"`)가 찍히고 곧바로 `"msg": "scheduler_stopping"`이 이어진 뒤 (사이에 APScheduler 자신의 줄이 섞일 수 있다)
 **즉시 종료**된다. 에러 없이 조용히.
 
 **배우는 것:** `scheduler.start()`는 타이머만 등록하고 반환한다.
@@ -340,22 +349,28 @@ docker-compose exec postgres psql -U lede -d lede -c "SELECT id, digest_date, st
 
 **기대 결과**
 
-| | 1회차 | 2회차 |
-|---|---|---|
-| `collect` | `new: N` | `new: 0, duplicate: N` |
-| `summarize` | `summarized: N` | `summarized: 0` |
-| `digest` | `status: sent` | `status: already_sent` |
-| `digests` 행 수 | 1 | **1 (그대로)** |
+| | 1회차 | 2회차 | 어디서 보나 |
+|---|---|---|---|
+| `collect` | `new: N` | `new: 0, duplicate: N` | 워커 로그의 `pipeline_done` 줄 |
+| `summarize` | `summarized: N` | `summarized: 0` | 같은 줄 |
+| 다이제스트 | `status: sent` | `status: already_sent` | 워커 로그의 `digest_done` 줄 (별도 잡이라 `pipeline_done`에는 `enqueued`만 나온다) |
+| `digests` 행 수 | 1 | **1 (그대로)** | 위 psql |
+
+워커 로그 보기: `docker-compose logs worker | Select-String "pipeline_done|digest_done"`
+
+> `sent`가 나오려면 관심사가 등록돼 있고 그와 겹치는 키워드의 글이 있어야 한다(3-1 실습으로 등록). 매칭이 0건이면 두 번 다 `skipped_no_items`이고 `digests` 행은 생기지 않는다 — 그것도 정상 동작이다.
 
 **배우는 것:** 멱등성 3종 세트가 각각 어디서 막는지.
-① `content_hash` UNIQUE ② `select_pending_contents`가 이미 요약된 것 제외
-③ `digests(user_id, digest_date)` UNIQUE + `status == "sent"` 체크
+① `content_hash`·`original_url` UNIQUE ② `select_pending_contents`가 이미 요약된 것 제외
+③ `digests(user_id, digest_date)` UNIQUE + 유저별 락 + `pending → sent` 조건부 UPDATE (STUDY_NOTES "발송 멱등성")
 
 ---
 
 ### 6-1. dead-letter 관찰 — 일부러 실패시키기 ★ (커리큘럼 강력 추천, 20분)
 
 **목표:** 실패 격리와 dead-letter park를 눈으로 본다.
+
+먼저 `.env`에 `DEADLETTER_RETRY_INTERVAL_HOURS=0`을 넣는다. 기본값(12시간)에서는 한 번 실패한 글을 12시간 안에는 다시 부르지 않아서, 연달아 돌려도 `attempts`가 1에서 멈춘다(그것이 "attempts를 실행 단위로 센다"는 설계다 — 이 실습은 그 간격을 꺼서 며칠 치를 몇 분에 본다).
 
 `app/llm/providers/fake.py`를 임시 수정:
 
@@ -364,14 +379,14 @@ import random
 from app.llm.provider import LLMError
 
 class FakeProvider:
-    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+    async def summarize(self, *, title: str, body: str) -> LLMResult:
         self.call_count += 1
         if random.random() < 0.34:                     # 3번 중 1번 실패
             raise LLMError("의도적 실패 (실습)")
         ...
 ```
 
-파이프라인을 3~4회 실행하고 매번 확인:
+코드와 `.env`를 바꿨으니 `docker-compose up -d --build`로 다시 띄운 뒤, 파이프라인을 3~4회 실행하고 매번 확인:
 
 ```powershell
 docker-compose exec postgres psql -U lede -d lede -c "SELECT job_type, content_id, attempts, left(error,40) FROM dead_letters ORDER BY attempts DESC;"
@@ -380,12 +395,15 @@ docker-compose exec postgres psql -U lede -d lede -c "SELECT job_type, content_i
 
 **기대 결과**
 - 1회차: 일부 콘텐츠가 `dead_letters`에 `attempts=1`로 기록되고, **나머지는 정상 요약됨** (실패 격리)
-- 재실행: 실패했던 것만 다시 시도되어 `attempts`가 2, 3으로 증가
-- `attempts >= 3`(`DEADLETTER_MAX_ATTEMPTS`): **park되어 더 이상 시도하지 않음**
+- 재실행: 실패했던 것만 다시 시도된다. 또 실패하면 `attempts`가 2, 3으로 증가하고, **성공하면 그 행이 사라진다** (`GET /dead-letters`는 "지금 실패 중인 글" 목록이다)
+- `attempts >= 3`(`DEADLETTER_MAX_ATTEMPTS`): **park되어 더 이상 시도하지 않음**. `DELETE /dead-letters/{id}`로 풀 수 있다
 - 파이프라인은 한 번도 멈추지 않는다
+- 워커 로그에는 실패마다 `summarize_dead_lettered` 줄이 남는다(`attempts`, 임계에 닿았으면 `"parked": true`)
+
+`LLMError`를 `LLMTransientError`(일시 장애)나 `LLMConfigError`(설정 오류)로 바꿔 던지면 `dead_letters`에 **아무것도 쌓이지 않는다** — "글 탓인 실패만 dead-letter로 간다"를 확인하는 변형 실습.
 
 **배우는 것:** 절대규칙 5(실패 격리)와 무한 재시도 방지(park).
-**끝나면 `fake.py`를 반드시 되돌린다** (`git checkout app/llm/providers/fake.py`).
+**끝나면 `fake.py`와 `.env`를 반드시 되돌린다** (`git checkout app/llm/providers/fake.py`, `.env`에서 `DEADLETTER_RETRY_INTERVAL_HOURS=0` 줄 제거).
 
 ---
 
@@ -410,7 +428,9 @@ TIME                                 # 지금 시각과 비교 → score가 크�
 ```
 
 **배우는 것:** `sleep`으로 기다리지 않고 **자원을 놓고 큐에 순번을 맡기는** 것의 실체.
-`full_jitter` 덕에 실행할 때마다 defer 값이 달라지는 것도 확인해볼 것.
+`full_jitter` 덕에 실행할 때마다 defer 값이 달라지는 것도 확인해볼 것 — 워커 로그의 `summarize_retry_scheduled` 줄에 `defer_seconds`가 찍힌다.
+대기 상한은 30 → 60 → 120초(`app/retry.py`의 `rate_limit_delay`)라 네 번째 시도까지 몇 분 걸릴 수 있다.
+네 번째(마지막) 시도에서도 429면 잡은 실패하지 않고 끝나며 다이제스트 잡을 건다 — `pipeline_done`이 WARNING이고 `problems`에 `summarize_rate_limited`가 들어 있다.
 
 **끝나면 되돌린다.**
 
@@ -444,11 +464,15 @@ SCORING_STRATEGY=jaccard      →  embedding
 EMBEDDING_PROVIDER=fake       →  ollama
 ```
 
+두 값은 **함께** 바꾼다. `SCORING_STRATEGY=embedding`인데 `EMBEDDING_PROVIDER=fake`이면 워커가 뜨지 않는다(가짜 벡터가 DB에 남는 것을 막는 검사 — `app/embedding/factory.py`의 `get_embedding_provider`).
+
 같은 콘텐츠·같은 관심사로 파이프라인을 돌리고 `digest_items.score`를 비교:
 
 ```powershell
 docker-compose exec postgres psql -U lede -d lede -c "SELECT di.content_id, di.score, c.title FROM digest_items di JOIN contents c ON c.id=di.content_id ORDER BY di.score DESC;"
 ```
+
+> 같은 날 두 번째 실행은 `already_sent`로 끝나고, 이미 수록된 글은 후보에서 빠진다. 전략을 바꿔 다시 뽑아 보려면 그날 다이제스트를 지우고 돌린다(실습용 DB에서만): `DELETE FROM digests WHERE digest_date = '<그날 날짜>';`(날짜는 4-1의 `SELECT ... FROM digests`로 확인 — 다이제스트 날짜는 스케줄 타임존 기준이라 DB의 `current_date`와 다를 수 있다) — `digest_items`는 CASCADE로 함께 지워진다. 지우기 전에 Jaccard 쪽 점수를 적어 둘 것.
 
 **기대 결과:** Jaccard는 0.0 / 0.11 / 0.25 처럼 **이산적**, 코사인은 0.4~0.9 사이 **연속적**.
 Jaccard가 0점 준 글이 코사인에서는 뽑히는 경우가 있는지 확인.
@@ -462,12 +486,14 @@ DESIGN §5 실측(`AI↔인공지능` 0.828 vs Jaccard 0.0)을 내 데이터로 
 
 ### M-1. Protocol 정합성이 실제로 잡히는지 (15분)
 
-[TODO_MYPY.md](../TODO_MYPY.md)대로 mypy를 설치한 뒤:
+mypy는 이미 dev 의존성에 들어 있다(`uv sync --extra dev`, 설정은 `pyproject.toml`의 `[tool.mypy]`). 도입 과정은 [TODO_MYPY.md](../TODO_MYPY.md).
 
 1. `app/llm/providers/anthropic.py`의 `summarize` 인자명을 `body` → `text`로 임시 변경
-2. `pytest` 실행 → **통과한다** (Fake만 쓰니까)
-3. `mypy app/` 실행 → `factory.py`에서 `Incompatible return value type` 에러
+2. `uv run pytest -q tests/test_worker.py` 실행 → **통과한다** (잡 테스트는 Fake만 쓰니까)
+3. `uv run mypy` 실행 → `app/llm/factory.py`에서 `Incompatible return value type` 에러
 4. 되돌린다
+
+> 전체 `pytest`를 돌리면 지금은 `tests/test_anthropic_provider.py`·`tests/test_summarize.py`의 일부도 실패한다 — 실제 provider 클래스를 가짜 응답으로 직접 부르는 단위 테스트가 있기 때문이다. 그런 테스트가 없던 때에는 전체가 통과했고, 그래서 mypy가 필요했다. 지금도 mypy는 "그 클래스를 부르는 테스트를 누가 써 뒀는가"와 무관하게 잡는다.
 
 **배우는 것:** 테스트가 잡지 못하는 영역이 있고, mypy가 그 구멍을 메운다.
 **"pytest 통과 = 안전"이 아니다.**

@@ -10,6 +10,7 @@
 > 개정: v1.7 (2026-12-11) — 정합성 리뷰 반영: 다이제스트 작업을 유저별 락으로 직렬화하고 밀린 pending 다이제스트를 다음 실행이 다시 발송, 빈 다이제스트·후보 기간 기준·`digests.status` CHECK 정리(§5·§8), 파이프라인 단계가 실패해도 다이제스트 잡을 건다(§5), dead-letter attempts를 실행 단위로 세고 성공하면 지움(§5), 겹쳐 도는 요약 실행 차단(§5), LLM 출력 보정·검증 — 요약 줄 수·키워드 수(§5), 키워드 정규화에 유니코드 NFKC 적용(§5)
 > 개정: v1.8 (2026-12-11) — 장애 대응 리뷰 반영: 스케줄러의 기동 시 따라잡기와 큐 등록 재시도(§2·§5), worker 감시 스크립트의 정상 종료 — 신호 전달 후 자식을 기다림(§2), 저장소 restart 정책과 Redis 영속화(AOF·이름 있는 볼륨)(§8), app·worker health check(§8), DB 시간 상한과 DB 장애의 503 응답(§5·§8), LLM 오류 분류 — 설정·인증 오류는 dead-letter에 쌓지 않음(§5), 수집 중 DB 오류의 소스 단위 격리(§5)
 > 개정: v1.9 (2026-12-11) — 관측 리뷰 반영: 모든 로그 줄에 실행 문맥(job_id·job_try·digest_date)을 싣고 단계별 소요 시간을 남김, 다이제스트 잡의 결과를 `digest_done` 한 줄로 기록, Arq·APScheduler·uvicorn 로그를 같은 JSON 모양으로 통일(§8 "관측"), 실행당 LLM 사용량 합계, `summaries.created_at`(§5), compose 로그 회전(§8), 설정 검증 강화
+> 개정: v1.10 (2026-12-11) — 문서 현행화: 코드와 어긋난 서술 정리 — Redis는 큐로만 쓰고 프롬프트 캐싱은 설정만 된 상태임을 명시(§2·§4·§5), 역할 스케치의 잡 이름과 API 범위(§2·§4), full jitter 근거의 "병렬 요약" 서술(§5), 요약 실행 락 이후의 `max_jobs` 한계·Arq 기동 줄 로그·SES 설정 검증 위치(§8), 현황 기준일(§9), 소스 조사 건수(§11)
 > 상태: APPROVED
 > 모드: Builder (백엔드 포트폴리오)
 > 참조 기획서: [PROJECT_PLAN.md](./PROJECT_PLAN.md)
@@ -42,8 +43,8 @@
 | 워커 | **Arq** | async 네이티브 → API와 동일한 멘탈 모델로 코드 통일 |
 | 스케줄러 | **APScheduler** | MVP엔 충분. **worker 컨테이너 내 별도 프로세스로 기동** (전용 컨테이너 불필요). 둘 중 한 프로세스라도 죽으면 컨테이너를 내려 재시작시킨다(스케줄러만 조용히 죽는 상황 방지). 예정 시각을 지나서 뜨면 오늘 분을 한 번 건다(아래 "스케줄러 프로세스와 감시", v1.8). 운영 시 Arq cron으로 흡수 가능 |
 | DB | **PostgreSQL** | |
-| 캐시 / 브로커 | **Redis** | Arq 작업 큐 + 캐시 겸용 |
-| AI | **LLM 추상화 레이어** | 저비용 모델 시작, 프롬프트 캐싱, 공급자 교체 가능 |
+| 큐(브로커) | **Redis** | Arq 작업 큐(대기·재시도 잡, 잡 결과, 워커 health check 키). 캐시로는 쓰지 않는다 — 요약 캐시의 실체는 PostgreSQL의 `content_hash`다(§5) |
+| AI | **LLM 추상화 레이어** | 저비용 모델 시작, 공급자 교체 가능. 프롬프트 캐싱은 설정만 돼 있고 측정된 효과는 없다(§5 비용 최적화) |
 | 컨테이너 | **Docker / docker-compose** | app + worker + postgres + redis 일괄 기동 (+ 한 번 돌고 끝나는 migrate 단계) |
 | 테스트 | **pytest + 가짜 LLM provider 주입** | 비용 0원으로 파이프라인 검증 |
 
@@ -71,14 +72,18 @@ APScheduler (스케줄러)   정해진 시각에 작업을 Redis 큐에 등록  
         │
         ▼
 Arq (워커)               큐에서 꺼내 실제 실행                      ← 요리사
-        │                 ├─ collect_feeds()    RSS 수집
-        │                 ├─ summarize(content) LLM 요약
-        │                 └─ send_digest(user)  메일 발송
+        │                 ├─ run_pipeline            수집 → 요약 → (임베딩), 끝나면 아래 잡을 큐에 넣는다
+        │                 │    ├─ collect_feeds      RSS 수집
+        │                 │    ├─ summarize_pending  LLM 요약
+        │                 │    └─ embed_pending      임베딩 (embedding 전략일 때만)
+        │                 └─ build_and_send_digest   선정 + 메일 발송 (별도 잡 — §5)
         ▼
-FastAPI (API)            사용자/관심사 CRUD, 다이제스트 조회        ← 홀 서버
+FastAPI (API)            관심사 등록·조회·삭제, dead-letter 조회·해제, 헬스 체크   ← 홀 서버
                           무거운 일은 직접 안 하고 워커에 위임
-Redis                    작업 대기열 + 캐시                         ← 주문 전표 게시판
+Redis                    작업 대기열 (Arq)                          ← 주문 전표 게시판
 ```
+
+잡 이름은 `app/worker.py`의 함수 이름이다. 단계 셋(`collect_feeds`·`summarize_pending`·`embed_pending`)은 `run_pipeline`이 직접 부르고, 수동 실행용으로 따로 걸 수도 있다. 다이제스트를 조회하는 API는 없다 — 발송 여부는 `digests` 테이블과 `digest_done` 로그로 본다(§8 "관측").
 
 ---
 
@@ -119,10 +124,10 @@ Redis                    작업 대기열 + 캐시                         ← �
                                   일일 다이제스트 → Email(EmailSender — 현재 Fake, SES는 미구현 §8)
 
   ┌──────────────┐
-  │  FastAPI App │  사용자/관심사 CRUD + 다이제스트 조회 + /docs(Swagger)
+  │  FastAPI App │  관심사 CRUD + dead-letter 조회·해제 + 헬스 체크 + /docs(Swagger)
   └──────────────┘
 
-  공통: PostgreSQL(영속), Redis(큐+캐시)
+  공통: PostgreSQL(영속), Redis(Arq 작업 큐)
 ```
 
 **분리 원칙:** API는 즉시 응답, 무거운 일(수집·요약·발송)은 전부 워커로 위임.
@@ -152,7 +157,7 @@ Redis                    작업 대기열 + 캐시                         ← �
 ### 비용 최적화 (확정)
 - LLM 호출은 인터페이스로 추상화 → 모델 교체 + 테스트 더블 주입
 - 요약·키워드는 저비용 모델(flash/mini/nano급)로 시작, 측정 후에만 승급
-- **프롬프트 캐싱**으로 반복 시스템 프롬프트 비용 절감
+- **프롬프트 캐싱은 설정만 돼 있고, 측정된 효과는 없다** — Anthropic provider가 시스템 프롬프트에 `cache_control`을 걸지만, 실측(2026-10-28)에서 캐시 읽기는 0이었다. 시스템 프롬프트가 Haiku의 최소 캐시 길이보다 짧아 캐시가 걸리지 않는다([ANTHROPIC-실측.md](./ANTHROPIC-실측.md)). Ollama에는 프롬프트 캐시가 없다. 실제 비용 레버는 아래의 `content_hash` 캐싱이다
 - **예상 읽기 시간은 LLM이 아니라** 본문 글자수 ÷ 분당 속도로 직접 계산
 - 출력은 **구조화(JSON)** 로 받아 파싱
 - `content_hash` 캐싱으로 동일 콘텐츠 재요약 0회
@@ -165,7 +170,7 @@ Redis                    작업 대기열 + 캐시                         ← �
   - **단계가 실패해도 다이제스트 잡은 건다 (v1.7)** — Arq는 `Retry`가 아닌 예외와 시간 초과를 재시도하지 않는다. 수집·요약·임베딩이 예상치 못한 예외로 끝났을 때 다이제스트 잡을 걸지 않으면, 그때까지 커밋된 요약이 있는데도 그날은 다이제스트가 없다. 그래서 `run_pipeline`은 그런 예외에서도 다이제스트 잡을 걸고 **원래 예외를 그대로 올린다**(잡은 실패로 기록된다. 큐 등록까지 실패하면 로그만 남기고 원래 예외를 올린다). 걸지 않는 경우는 둘이다: 요약의 `Retry`(이 잡이 다시 돈다)와 취소(`CancelledError` — 워커 종료 때 Arq가 잡을 다시 돌린다). **시간 초과**는 따로 다룬다: Arq의 잡 타임아웃은 `asyncio.wait_for`라 잡 코루틴에는 `CancelledError`로 보이고 워커 종료의 취소와 구분되지 않는다. 그래서 `run_pipeline`이 Arq 타임아웃(1,800초)보다 60초 이른 **자체 기한**(1,740초)을 두고, 그 초과(`TimeoutError`)를 위 "예상치 못한 예외"와 같게 처리한다. 남는 한계: 기한 뒤의 정리가 60초를 넘겨 Arq 타임아웃까지 걸리거나 프로세스가 강제 종료(SIGKILL·OOM)되면 걸리지 않는다 — 그날 요약된 글은 후보 기간 안에 남아 다음 실행의 다이제스트에 실린다.
   - **다이제스트 잡의 id는 날짜에서 나온다 (v1.5)** — `digest:<digest_date>`. Arq는 같은 id의 잡이 대기·실행 중이면 새로 넣지 않으므로, `run_pipeline`이 다시 돌아도 큐에는 하나만 남는다. 중복 발송을 막는 실체는 여전히 `digests` UNIQUE이고, 이 id는 그 앞단의 정리다. Arq는 결과가 남아 있는 id도 거절하므로(기본 1시간), 이 잡은 결과를 Redis에 남기지 않게 등록한다 — 끝난 뒤 같은 날짜를 바로 다시 걸 수 있다. 발송 여부는 `digests` 테이블과 로그로 본다.
   - **수집과 요약은 나누지 않는다 (v1.5)** — 요약의 429 재시도는 수집부터 다시 돈다. 수집은 멱등이고 LLM 비용이 없으며, 스스로 잡을 재시도시키지 않아 시도 횟수도 쓰지 않는다. 발송에서 문제였던 두 가지가 해당하지 않으므로 그대로 둔다.
-  - **LLM 요약 경로엔 full jitter 적용** — 새 글 다수를 병렬로 요약하다 공유 rate limit(429)에 걸리면 작업들이 동시에 실패→동시에 재시도하며 thundering herd가 발생한다. 대기 시간을 `random(0, min(cap, base × 2**(attempt-1)))`로 무작위화(full jitter)해 재시도 파도를 흩뿌린다(attempt는 1부터 — 첫 재시도의 상한이 base). (Arq `Retry(defer=...)`에 이 값을 실어 보냄)
+  - **LLM 요약 경로엔 full jitter 적용** — 공급자의 rate limit은 계정 단위로 공유된다. 같은 한도를 쓰는 실행이나 프로세스가 여럿이면(스케줄 실행과 수동 실행, 워커 여러 대, 같은 키를 쓰는 다른 프로그램) 429를 함께 받고, 대기 시간이 같으면 함께 돌아와 다시 함께 걸린다(thundering herd). 한 실행 안의 요약은 순차다(글마다 `await`, 건별 커밋) — 병렬 요약 때문이 아니라 한도를 나눠 쓰는 실행들 때문에 두는 장치다. 대기 시간을 `random(0, min(cap, base × 2**(attempt-1)))`로 무작위화(full jitter)해 재시도 파도를 흩뿌린다(attempt는 1부터 — 첫 재시도의 상한이 base). (Arq `Retry(defer=...)`에 이 값을 실어 보냄)
     - **base 30초, cap 300초 (v1.8)** — 공급자의 rate limit은 분 단위 창인데, 예전 base 2초로는 `MAX_TRIES=4`의 세 번 대기가 합쳐 최대 14초(2+4+8)라 재시도 세 번을 한도에 걸린 그 1분 안에서 다 쓸 수 있었다(잡 재시도는 수집부터 다시 돈다). base 30초면 상한이 30 → 60 → 120초(합 최대 210초)로 창과 같은 자릿수가 된다. **30초는 측정으로 정한 값이 아니라 출발값이다** — 429 빈도와 `retry-after` 분포를 로그(`summarize_rate_limited`·`summarize_retry_scheduled`)로 보고 조정한다. cap은 `MAX_TRIES`를 올렸을 때 지수가 끝없이 자라지 않게 하는 안전판이다(지금은 닿지 않는다)
     - **서버의 `retry-after`를 하한으로 쓴다 (v1.8)** — 429 응답에 `retry-after`(또는 `retry-after-ms`)가 있으면 두 provider 모두 그 값을 예외에 실어 올리고, 잡은 `min(retry-after, 600초) + full jitter`만큼 미룬다. 서버가 알려 준 시각보다 일찍 가면 또 429다. `max`가 아니라 더하는 이유는 같은 429를 받은 실행들의 `retry-after`가 같기 때문이다 — `max`면 모두 같은 시각에 돌아온다. 600초 상한은 남이 주는 헤더 값이 잡을 몇 시간씩 미루지 못하게 한다
   - **RSS는 소스 단위로 재시도 (v1.4)** — 한 소스가 실패했다고 잡 전체를 재시도하면 멀쩡한 소스를 다시 긁고, 뒤 단계(요약·발송)가 밀리며, 잡의 재시도 횟수를 수집이 다 써서 요약 쪽 429 재시도 여유가 사라진다. 그래서 실패한 소스만 `COLLECT_MAX_TRIES`(기본 3)회까지 다시 시도하고, 끝내 실패하면 로그와 결과 요약(`failed`)에 남긴 채 다음 단계로 진행한다. 다시 해도 결과가 같은 실패(크기 상한 초과, 잘못된 피드 URL)는 재시도 없이 바로 포기한다.
@@ -345,7 +350,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 - **한 줄 = JSON 하나, 모든 프로세스가 같은 모양** — 공통 키는 `ts`·`level`·`logger`·`msg`이고, lede.* 로그는 `event`와 구조화 필드를 더한다. Arq·APScheduler·uvicorn의 로그도 같은 핸들러로 받는다. 전에는 일반 텍스트로 같은 스트림에 섞여 나왔다 — Arq 줄에는 날짜가 없었고, 잡 타임아웃과 처리되지 않은 예외는 Arq의 여러 줄짜리 traceback으로만 남았고, APScheduler는 핸들러가 없어 WARNING 이상만 시각 없이 stderr로 나왔다. 핸들러는 네 로거(`lede`·`arq`·`apscheduler`·`uvicorn`)에만 달고 전파를 끊어 한 레코드가 한 번만 나온다. 루트 로거에는 달지 않는다 — 다른 라이브러리가 무엇을 내보낼지는 이 프로젝트가 정하지 못한다.
   - **예외는 그 줄의 필드다** — `exc_type`·`exc_msg`(500자)·`exc`(traceback, 4,000자: 넘으면 앞과 뒤를 남기고 가운데를 버린다). 메시지 본문은 2,000자, 오류 문구 필드(`error`)는 어디서나 500자에서 자른다(`describe_error` 한 곳) — 오류 문구는 남이 만들고, DB 오류에는 SQL과 파라미터 조각이 실린다.
   - **uvicorn 접근 로그는 남기되 성공한 `GET /health`만 버린다** — API 요청의 기록은 이것뿐이라 남긴다. 다만 compose의 healthcheck가 부르는 줄이 하루 수천 줄이라 파이프라인의 몇 줄을 덮는다. 실패한 확인과 `/health/ready`는 남는다.
-  - 남는 한계: Arq가 워커 기동 직후 찍는 두 줄("Starting worker …", Redis 정보)은 `startup` 훅보다 먼저라 Arq의 기본 포맷으로 나온다. `arq --custom-log-dict app.logging_config.ARQ_LOG_CONFIG`로 띄우면 그 줄도 JSON이 된다.
+  - Arq가 워커 기동 직후 찍는 두 줄("Starting worker …", Redis 정보)은 `startup` 훅보다 먼저다. compose는 worker를 `arq app.worker.WorkerSettings --custom-log-dict app.logging_config.ARQ_LOG_CONFIG`로 띄우므로 그 줄도 JSON으로 나온다. 남는 한계: 이 옵션 없이 `arq`를 손으로 띄우면 그 두 줄만 Arq의 기본 포맷이다.
 - **실행 문맥** — 잡이 시작할 때 `job`·`job_id`·`job_try`(와 날짜가 정해지면 `digest_date`)를 `contextvars`에 두고, 핸들러의 필터가 그 잡 안에서 남는 **모든** 줄에 싣는다. 수집·요약·provider는 자기가 어느 잡 안에서 도는지 모른다 — 인자로 끌고 다니지 않는다. `job_id`로 거르면 한 실행의 줄(dead-letter, LLM 사용량, 서드파티 로그 포함)이 모인다. 스케줄 실행의 `job_id`는 `pipeline:<날짜>`·`digest:<날짜>`라 날짜로도 찾는다.
   - **잡끼리 섞이지 않는 이유** — Arq는 잡마다 asyncio 태스크를 따로 만들고, 태스크는 만들어질 때 문맥을 복사해 간다. 잡 안에서 넣은 값은 그 복사본에만 있다. 그래도 잡이 끝날 때(예외·취소 포함) 되돌린다 — 태스크를 거치지 않는 직접 호출에서 새지 않게 한다. `run_pipeline`이 직접 부르는 단계(수집·요약·임베딩)는 문맥을 새로 열지 않고 그 실행의 것을 쓴다.
   - Arq 자신의 줄("→ 시작", "← 끝", "! failed")은 워커의 태스크에서 찍혀 문맥이 없다. 대신 메시지에 `<job_id>:<함수 이름>`이 있다.
@@ -377,12 +382,12 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 | **park된 dead-letter id를 요약 대기 조회의 바인드 파라미터로 넘긴다** | asyncpg의 문당 파라미터 상한 32,767개 (드라이버 고정값) | park된 글이 **수만 건**에 가까워질 때. park가 그만큼 쌓였다는 것 자체가 먼저 볼 문제다 |
 | **보존 기간 정책이 없다** — 글·요약을 지우지 않는다 | `contents` 10,000건당 약 232 MB (측정 — 압축되지 않는 합성 본문이라 상한), 임베딩 포함 `summaries` 9,900건당 약 74 MB (측정). 현재 유입이면 연 수십 MB (추정) | 디스크가 문제 되거나 삭제를 도입할 때. `user_events.content_id`·`dead_letters.content_id`·`contents.source_id`에 인덱스가 없어 CASCADE 삭제가 그 테이블들을 훑는다는 점을 그때 함께 다룬다 |
 | **잡 시간 예산** — `job_timeout` 1,800초, `SUMMARIZE_BATCH_LIMIT` 50 | 로컬 Ollama 지연 분포([OLLAMA.md](./OLLAMA.md)) 기준 배치 하나에 약 1,055초 = 예산의 59% (추정) | 건당 평균 지연이 **36초**(1,800 ÷ 50)를 넘으면 예산을 넘는다. Arq는 시간 초과된 잡을 재시도하지 않는다 — 건별 커밋이라 끝난 요약은 남고, `run_pipeline`이 Arq보다 60초 이른 자체 기한(1,740초)에서 멈추며 다이제스트 잡을 건다(§5 "단계가 실패해도 다이제스트 잡은 건다", v1.7). `SUMMARIZE_BATCH_LIMIT`·`EMBED_BATCH_LIMIT`을 올리거나 더 느린 모델로 바꿀 때 다시 계산한다 |
-| **Arq `max_jobs`가 기본값 10** — 수동 `summarize_pending`이 스케줄된 `run_pipeline`과 겹치면 같은 대기 글을 양쪽이 LLM에 보낸다 | 중복 요약은 저장되지 않는다(`summaries.content_id` UNIQUE). 버리는 것은 호출 비용 — 한 번 겹칠 때 로컬 CPU 약 15분, Haiku면 약 0.33 USD (추정) | 수동 실행이 잦아지거나 유료 provider를 상시로 쓸 때. `max_jobs=1`로 바꾸지 않았다 — 헬스체크용 `ping`까지 파이프라인 뒤에 줄을 선다 |
+| **Arq `max_jobs`가 기본값 10** — 한 워커 안에서 잡이 겹쳐 돈다. 요약의 겹침은 요약 실행 락이 막는다(§5 "요약 실행은 한 번에 하나", v1.7 — 겹친 실행은 `skipped_concurrent`). **임베딩 단계에는 그런 락이 없다**: 수동 `embed_pending`이 embedding 전략의 `run_pipeline`과 겹치면 같은 요약을 양쪽이 임베딩한다 | 겹친 쪽은 같은 행을 다시 UPDATE할 뿐이다(중복 행 없음). 버리는 것은 임베딩 호출 — 겹친 한 번에 최대 `EMBED_BATCH_LIMIT`건(기본 160, provider 호출 10회). 비용·시간은 측정하지 않았다 | 수동 `embed_pending`이 잦아지거나 유료 임베딩 provider를 붙일 때. `max_jobs=1`로 바꾸지 않았다 — 헬스체크용 `ping`까지 파이프라인 뒤에 줄을 선다 |
 | **피드 크기 상한 5 MB**(`COLLECT_MAX_FEED_BYTES`)가 글 길이와 피드당 항목 수의 실질적 상한이다 | feedparser 피크 메모리는 문서 크기의 4.2배 (측정). gzip 청크 하나가 풀리는 순간에는 일시적으로 수십 MB까지 늘 수 있다 (추정) | 상한을 올릴 때, 또는 워커 메모리 제한(compose)을 낮출 때 |
 | **요약 대기 글을 본문째 읽는다** | 행당 약 18 KB, 그중 17 KB가 본문 (측정). 50행 = 1.8 MB, 5,000행 = 94 MB (측정) | `SUMMARIZE_BATCH_LIMIT`을 올릴 때 — 이 수치로 메모리를 먼저 계산한다 |
 
 ### 이메일 발송 주의 (SES)
-- **현황(2026-10): SES sender는 미구현.** `app/email/senders/`에는 `FakeEmailSender`만 있고, `EMAIL_PROVIDER`가 `fake` 외 값이면 `app/email/factory.py`가 `ValueError`를 던진다. 렌더링 결과는 `docs/samples/`로 확인.
+- **현황(2026-12): SES sender는 미구현.** `app/email/senders/`에는 `FakeEmailSender`만 있다. `EMAIL_PROVIDER`가 `fake` 외 값이면 설정 로드 단계에서 검증 오류로 기동이 멈춘다(`app/config.py` — 허용 값이 `fake` 하나인 `Literal`). `app/email/factory.py`의 `ValueError`는 그 검증을 거치지 않은 값에 대한 두 번째 방어선이다. 렌더링 결과는 `docs/samples/`로 확인.
 - 알려진 구멍: `sender.send()` 성공과 `mark_sent` 커밋 사이에 프로세스가 죽으면 재발송된다(at-least-once). sender가 Fake인 지금은 실제 피해가 없고, SES를 붙일 때 다룬다. v1.7의 유저별 락(§5 "다이제스트 상태와 직렬화")은 **겹쳐 도는 실행**의 중복 발송을 막을 뿐 이 구멍은 그대로다 — 죽은 프로세스의 트랜잭션은 롤백되고 다이제스트는 `pending`으로 남아, 잡 재시도나 다음 날 실행의 "밀린 pending 다시 보내기"가 한 번 더 보낸다. 밀린 pending 재발송은 이 구멍이 드러나는 경로를 하나 늘린 것이기도 하다(전에는 재시도가 다 끝나면 다시 보낼 주체가 없었다). 보내지 못하는 것보다 두 번 받는 쪽을 택했다.
 - SES sender를 붙일 때의 조건 (v1.7): **발송 호출에 타임아웃을 명시한다.** 유저별 락이 발송 중에도 잡혀 있으므로(§5), 응답 없는 발송은 DB 트랜잭션·연결 하나와 같은 유저의 다른 다이제스트 잡을 함께 붙잡는다.
 - SES는 초기 **샌드박스 모드** — 인증된 주소로만 발송 가능. MVP("내 메일")엔 무관.
@@ -392,7 +397,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
 
 ## 9. 성공 기준
 
-> 현황 기준일: 2026-12-10
+> 현황 기준일: 2026-12-11
 
 - [x] `docker compose up` 한 줄로 전체 스택 기동 (migrate 단계가 마이그레이션·seed, worker가 스케줄러까지 자동)
 - [ ] RSS 다중 소스 → 요약 → 일일 다이제스트 이메일이 스케줄대로 자동 발송 — **부분 달성**: 다중 소스 수집·요약·다이제스트 빌드는 스케줄로 자동 실행. **실제 메일 발송은 미달성**(sender가 Fake, §8)
@@ -436,7 +441,7 @@ IR 교과서가 정확히 이 한계를 지적하며 tf-idf·코사인 유사도
   - 어느 쪽이든 **의미 동의어(`AI`↔`인공지능`, `주식`↔`증시`)는 정규화가 아니라 임베딩 전략(`SCORING_STRATEGY=embedding`)이 문서화된 답**이다(§5 실측).
     (a)·(b)는 Jaccard 전략을 기본으로 두는 한에서의 선택이다.
 
-### 소스 조사 결과 (2026-06, 후보 5곳)
+### 소스 조사 결과 (2026-06, 후보 9곳 — 채택 3 · 보류 6)
 
 | 소스 | RSS | 본문 | 판정 | 비고 |
 |------|:---:|:----:|------|------|
