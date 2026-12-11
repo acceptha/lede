@@ -79,9 +79,10 @@ OLLAMA_MODEL=exaone3.5:2.4b
 ```
 
 - **호스트(내 PC)에서 워커/스크립트 실행 시**: 위 그대로 (`localhost:11434`).
-- **docker 컨테이너(worker)에서 host의 Ollama 사용 시**: 컨테이너 안에서는 `localhost`가 컨테이너 자신을 가리키므로 host를 가리키게 바꾼다.
+- **docker 컨테이너(worker)에서 host의 Ollama 사용 시**: 바꿀 것이 없다. 컨테이너 안에서는 `localhost`가 컨테이너 자신을 가리키므로, compose가 worker의 `OLLAMA_BASE_URL`을 `http://host.docker.internal:11434`로 덮어쓴다(`docker-compose.yml`).
+- **컨테이너에서 다른 주소의 Ollama를 쓸 때**: `.env`의 `OLLAMA_DOCKER_BASE_URL`을 바꾼다. `OLLAMA_BASE_URL`을 바꿔도 컨테이너에는 효과가 없다 — worker는 그 값을 쓰지 않는다.
   ```
-  OLLAMA_BASE_URL=http://host.docker.internal:11434
+  OLLAMA_DOCKER_BASE_URL=http://다른-호스트:11434
   ```
 
 ### 동작 방식 (요약)
@@ -91,11 +92,19 @@ summarize_pending 잡
        └─ provider.summarize(title, text)   ← OllamaProvider
             └─ POST localhost:11434/api/chat
                { model, messages, format(JSON 스키마), stream:false }
-            ← {"message":{"content": "<스키마에 맞는 JSON>"}}
-       → LLMSummary(summary_lines, keywords)
+            ← {"message":{"content": "<스키마에 맞는 JSON>"}, "prompt_eval_count": …, "eval_count": …}
+       → LLMResult(summary=LLMSummary(summary_lines, keywords), usage=LLMUsage(토큰·지연))
 ```
 - 구조화 출력은 Ollama의 `format`(JSON 스키마)으로 강제 → `LLMSummary`로 검증.
-- 비용 $0, rate limit 없음. 실패는 모두 `LLMError`로 격리되고, 잡 재실행이 곧 재시도(멱등성).
+- 반환값은 `LLMResult`다 — 검증된 요약과 그 호출의 사용량(`LLMUsage`: `input_tokens`·`output_tokens`·`latency_ms`. 프롬프트 캐시가 없어 `cache_*`는 `null`). 로그(`llm_usage`)와 실행 합계는 요약 파이프라인이 낸다.
+- 비용 $0. 밖으로 나가는 예외는 `LLMError` 계열뿐이고, Anthropic과 같은 분류표(`app/llm/provider.py`의 `classify_status`)로 나뉜다 — 처리 방식이 종류마다 다르다(DESIGN §5 "LLM 오류 분류"):
+
+  | 상황 | 예외 | 파이프라인의 처리 |
+  |------|------|-------------------|
+  | 연결 실패·타임아웃·408·409·5xx | `LLMTransientError` | dead-letter에 쌓지 않고 다음 실행으로 미룸. 3회 연속이면 그 실행의 요약을 접음 |
+  | 404(모델 미설치·이름 오타)·401·403 등 | `LLMConfigError` | dead-letter에 쌓지 않고 첫 건에서 그 실행의 요약을 접음 |
+  | 429 | `LLMRateLimitError` | 잡 단위 full jitter 재시도. 로컬 Ollama는 보통 주지 않지만 앞단에 프록시를 두거나 원격 Ollama를 쓰면 올 수 있다 |
+  | 400·413·422, 스키마에 맞지 않는 출력 | `LLMError` | 그 글의 실패 → dead-letter 기록 |
 
 ---
 
@@ -133,9 +142,9 @@ Ollama는 `num_ctx`(컨텍스트 창, 토큰)를 넘는 입력을 **오류 없�
 |------|------|------|
 | `curl_exit=7` / connection refused | Ollama 미실행 | 트레이 확인 또는 `ollama serve` |
 | `{"models":[]}` | 모델 미다운로드 | `ollama pull exaone3.5:2.4b` |
-| `404 model not found` | 모델명/태그 불일치 | `ollama list`의 이름과 `OLLAMA_MODEL` 일치 |
+| `404 model not found` | 모델명/태그 불일치 | `ollama list`의 이름과 `OLLAMA_MODEL` 일치. 설정 오류로 분류돼 글이 park되지 않고, 로그에 `summarize_config_error`가 남는다 |
 | 첫 호출 타임아웃 | 모델 메모리 로딩(느림) | 타임아웃 여유(기본 120s) / 한 번 워밍업 |
-| 컨테이너에서 연결 안 됨 | `localhost`가 컨테이너 자신 | `OLLAMA_BASE_URL=http://host.docker.internal:11434` |
+| 컨테이너에서 연결 안 됨 | host의 Ollama가 꺼져 있거나, `OLLAMA_DOCKER_BASE_URL`을 컨테이너에서 닿지 않는 주소(`localhost` 등)로 바꿈 | host에서 `curl http://localhost:11434/api/tags` 확인. `OLLAMA_DOCKER_BASE_URL`은 비워 두면 `http://host.docker.internal:11434` |
 | 한국어 요약 품질 아쉬움 | 작은 모델 한계 | `exaone3.5:7.8b` 등 상위 모델로 교체 |
 
 ---

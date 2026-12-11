@@ -11,7 +11,7 @@
 ## 1. 현재 구조
 
 ```python
-# app/worker.py:69-86
+# 리팩터링 전의 app/worker.py (2026-09). 지금 이 루프는 app/collect/pipeline.py의 collect_all_sources에 있다
 async with SessionFactory() as session:
     sources = (await session.execute(select(Source))).scalars().all()
     sink = SqlContentSink(session)
@@ -64,6 +64,8 @@ sqlalchemy.exc.InvalidRequestError:
 분리해뒀기 때문에 **구조 변경 없이 가능하다.**
 
 ### 적용 후 형태 (초안)
+
+> 리팩터링 전 구조 기준의 스케치다. 지금 코드에 옮길 때 달라지는 점: 대상은 `collect_all_sources`(`app/collect/pipeline.py`)의 소스 루프이고, 재시도는 잡 단위 `Retry`가 아니라 소스 단위라 맨 끝의 `raise Retry(...)`는 해당하지 않는다. 수집은 소스마다 조회로 새 글만 걸러 INSERT하고 소스마다 커밋한다(DESIGN §5). fetch에는 크기·시간 상한(`max_bytes`·`total_timeout`)이 붙는다.
 
 ```python
 async def collect_feeds(ctx: dict) -> dict:
@@ -147,10 +149,11 @@ async def collect_feeds(ctx: dict) -> dict:
 
 ## 6. 선행 작업 ⚠️
 
-**`collect_feeds`에는 현재 단위 테스트가 없다.** (`tests/test_pipeline.py`는 이 함수를
-monkeypatch로 가짜 대체할 뿐이고, 내부 로직을 검증하지 않는다.)
+**해소됨(2026-12-10).** 작성 당시에는 `collect_feeds`의 내부 로직을 검증하는 테스트가 없었다
+(당시의 `tests/test_pipeline.py`는 이 함수를 monkeypatch로 가짜 대체할 뿐이었고, 그 파일은 지금 없다).
+지금은 수집 본체를 `tests/integration/test_pipeline_jobs.py`가 실 DB로 검증하고, 잡 래퍼는 `tests/test_worker.py`가 본다.
 
-리팩터링 전에 테스트를 먼저 붙인다 — **테스트 없이 동시성 코드를 고치면 안 된다.**
+원칙은 그대로다 — **테스트 없이 동시성 코드를 고치면 안 된다.**
 
 - [x] 수집 테스트 추가 — `tests/integration/test_pipeline_jobs.py` (2026-12-10, 가짜 fetch + 실 DB)
   - 소스 3개 중 1개가 `httpx.HTTPError`를 던져도 나머지 2개가 수집되는가 (실패 격리)
@@ -163,11 +166,11 @@ monkeypatch로 가짜 대체할 뿐이고, 내부 로직을 검증하지 않는�
 ## 7. 체크리스트
 
 - [x] 수집 테스트 선행 작성 (2026-12-10)
-- [ ] `MAX_CONCURRENT_FETCH` 상수 추가 (`app/worker.py`)
+- [ ] `MAX_CONCURRENT_FETCH` 상수 추가 (`app/collect/pipeline.py` — 수집 루프가 있는 곳)
 - [ ] `collect_source` 시그니처 결정 (fetch 분리 여부)
 - [ ] fan-out/fan-in 적용
-- [ ] 테스트 통과 확인 (`pytest -x -q tests/test_pipeline.py`)
-- [ ] `ruff check . && pytest` 후 커밋
+- [ ] 테스트 통과 확인 (`TEST_DATABASE_URL=... pytest -x -q tests/integration/test_pipeline_jobs.py` — 실 Postgres 필요)
+- [ ] `ruff check . && mypy && pytest` 후 커밋
 
 **커밋 메시지 초안**
 

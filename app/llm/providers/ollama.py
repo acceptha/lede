@@ -2,7 +2,7 @@
 
 - async httpx로 localhost:11434/api/chat 호출 (sync 블로킹 없음)
 - Ollama의 JSON 스키마 `format`으로 구조화 출력(summary_lines/keywords) 강제
-- 로컬 실행이라 비용 $0, rate limit 없음
+- 로컬 실행이라 비용 $0. 공급자 쪽 rate limit은 없지만 앞단 프록시 등이 429를 줄 수 있어 분류는 한다
 - 예외는 "누구 탓인가"로 나눈다 (DESIGN §5 "LLM 오류 분류", 분류표는 app/llm/provider.py):
   연결 실패·타임아웃·408·409·5xx → LLMTransientError(서버가 꺼져 있을 뿐 글 탓이 아님),
   429 → LLMRateLimitError(잡 단위 full jitter 재시도, retry-after가 있으면 싣는다),
