@@ -12,6 +12,7 @@ skip은 종료 코드 0이라, 설정이 빠진 채로 통합 테스트 0건이 
 """
 
 import asyncio
+import logging
 import os
 import socket
 import subprocess
@@ -110,6 +111,17 @@ def _allowed_hosts() -> set[str]:
         if host:
             hosts.add(host)
     return hosts
+
+
+@pytest.fixture(autouse=True)
+def _lede_logs_reach_caplog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """caplog이 lede.* 로그를 실행 순서와 무관하게 받게 한다.
+
+    setup_logging(app.main·워커 기동)이 'lede' 로거의 propagate를 끈다. caplog은 루트
+    로거에서 받으므로, 앞선 테스트가 앱을 한 번 띄우면 그 뒤 테스트의 caplog이 비어
+    혼자 돌릴 때만 통과하는 테스트가 생긴다. 테스트 동안만 propagate를 켠다.
+    """
+    monkeypatch.setattr(logging.getLogger("lede"), "propagate", True)
 
 
 @pytest.fixture(autouse=True)
