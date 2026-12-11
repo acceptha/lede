@@ -1,5 +1,14 @@
 # `docker compose up` 한 줄로 전체 스택 기동 (DESIGN §8 / 성공 기준 1).
 # 상시 서비스: app + worker + postgres + redis. migrate는 한 번 돌고 끝나는 초기화 단계.
+#
+# restart 정책은 상시 서비스 넷 모두에 둔다. app·worker에만 있으면 host 재부팅·Docker 데몬
+# 재시작·저장소 크래시 뒤에 app·worker만 돌아오고 postgres·redis는 내려간 채로 남는다 —
+# 워커는 Redis 연결에 실패해 재시작을 반복하고 API 요청은 전부 실패한다.
+#
+# healthcheck는 컨테이너를 재시작시키지 않는다(Docker는 unhealthy를 표시만 한다). 용도는
+# 두 가지다: `docker compose ps`에서 상태가 보이는 것, `docker compose up --wait`(CI의 기동
+# 확인)가 "떴다"가 아니라 "일할 수 있다"를 기다리는 것. 재시작은 프로세스가 죽었을 때
+# restart 정책이 한다.
 
 # app·worker·migrate가 공유하는 설정
 x-lede: &lede
@@ -19,31 +28,48 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lede}
       POSTGRES_DB: ${POSTGRES_DB:-lede}
     ports:
-      # host 5432는 native PostgreSQL이 점유할 수 있어 5433으로 공개.
+      # host 5432는 native PostgreSQL이 점유할 수 있어 기본 5433으로 공개.
+      # 그 포트도 쓰이고 있으면 .env의 POSTGRES_HOST_PORT로 옮긴다(이 파일을 고치지 않고).
+      # 공개 자체는 유지한다 — host에서 앱·alembic·통합 테스트를 직접 돌릴 때 쓴다.
       # 컨테이너 내부(app/worker)는 그대로 postgres:5432로 접속한다.
-      - "5433:5432"
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lede} -d ${POSTGRES_DB:-lede}"]
+      # -h 127.0.0.1: TCP로 확인한다. 첫 기동 때 이미지의 entrypoint는 초기화용 임시 서버를
+      # Unix 소켓으로만 띄우는데, 소켓으로 확인하면 그 임시 서버에 healthy가 뜨고 migrate가
+      # 곧 내려갈 서버에 붙는다. TCP는 진짜 서버가 뜬 뒤에만 열린다.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-lede} -d ${POSTGRES_DB:-lede}"]
       interval: 5s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
 
   # postgres·redis에는 메모리 상한을 두지 않는다. redis는 Arq의 큐·잡 결과 키를 들고 있어
   # 상한이나 eviction 정책(maxmemory)을 걸면 잡이 사라질 수 있다 — 기본값 그대로 둔다.
   redis:
     image: redis:7-alpine
+    # 큐에는 대기 중인 잡과 재시도로 미뤄 둔 잡이 들어 있다 — 잃으면 그날 실행이 사라진다.
+    # --appendonly yes: 쓰기마다 AOF에 남긴다(fsync는 기본값인 초당 1회 → 크래시로 잃는 것은
+    # 최대 1초분). 기본 설정(RDB 스냅샷만)은 쓰기가 적은 이 워크로드에서 최대 1시간분을 잃는다.
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      # host에 이미 Redis가 떠 있으면 .env의 REDIS_HOST_PORT로 옮긴다.
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      # 이름 있는 볼륨. 없으면 이미지가 /data를 익명 볼륨으로 만들어, `docker compose down`
+      # 뒤의 `up`이 빈 /data로 시작한다(큐가 통째로 사라진다).
+      - redisdata:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
 
   # 부트스트랩: 마이그레이션 + seed. 성공적으로 끝나야 app·worker가 뜬다.
   # (예전에는 worker가 겸했는데, 그러면 app이 테이블이 생기기 전에 요청을 받을 수 있었다.)
+  # 한 번 돌고 끝나는 단계라 restart 정책이 없다.
   migrate:
     <<: *lede
     command: sh -c "alembic upgrade head && python -m app.seed"
@@ -56,6 +82,19 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     ports:
       - "8000:8000"
+    healthcheck:
+      # /health는 liveness다 — DB 상태와 무관하게 프로세스가 요청을 받으면 200(app/main.py).
+      # DB까지 보는 /health/ready를 쓰지 않는 이유: DB가 잠깐 내려간 것은 이 컨테이너의
+      # 문제가 아니다. 이미지에 curl이 없어 파이썬 표준 라이브러리로 부른다(200이 아니면 예외).
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     # 실측 idle RSS 약 80MB. 상한은 폭주를 host 전체의 메모리 압박 대신 이 컨테이너의
     # 재시작(restart 정책)으로 바꾸기 위한 안전망이라, 정상 동작이 닿지 않게 넉넉히 둔다(약 6배).
     mem_limit: 512m
@@ -68,20 +107,78 @@ services:
 
   worker:
     <<: *lede
-    # 스케줄러와 arq를 같은 컨테이너에서 별도 프로세스로 띄운다 (DESIGN §2).
-    # 둘 중 하나라도 죽으면 컨테이너를 내려 restart 정책이 다시 올리게 한다.
-    # 스케줄러만 조용히 죽어 다이제스트가 끊기는 상황을 막기 위함.
+    # 스케줄러와 arq를 같은 컨테이너에서 별도 프로세스로 띄우고, 아래 bash 스크립트(PID 1)가
+    # 둘을 감시한다 (DESIGN §2). 감시할 명령은 스크립트 뒤의 인자로 넘긴다 —
+    # scripts/test_supervisor.sh가 같은 스크립트에 대역 프로세스를 넣어 검증한다.
+    #
+    # - 종료 요청(SIGTERM·SIGINT, 즉 `docker stop`): 두 자식에게 SIGTERM을 전달하고 **끝날
+    #   때까지 기다린 뒤** 0으로 끝난다. 기다리지 않고 끝나면 PID 1이 사라지는 순간 남은
+    #   프로세스가 SIGKILL된다 — Arq가 실행 중인 잡을 취소하고 정리(on_shutdown)할 틈이
+    #   없어, 잡의 in-progress 키가 남아 재시작 뒤 약 30분(job_timeout + 10초) 동안 그 잡을
+    #   다시 집지 못한다.
+    # - 자식 하나가 스스로 끝남: 다른 자식도 끝내고(기다린 뒤) 1로 끝난다 → restart 정책이
+    #   컨테이너를 다시 올린다. 스케줄러만 조용히 죽어 다이제스트가 끊기는 상황을 막는다.
+    #   종료 코드가 0이어도 마찬가지다 — 둘 다 스스로 끝날 이유가 없는 프로세스다.
+    #
+    # `$$`는 compose가 `$`로 바꿔 넘긴다(compose의 변수 치환을 피하는 표기).
+    # 스크립트를 파일로 빼지 않은 이유: 줄바꿈이 CRLF로 바뀐 체크아웃(Windows의 git 기본값)
+    # 에서 이미지에 복사된 .sh는 실행되지 않는다. YAML 안에 두면 줄바꿈이 정규화된다.
     command:
       - bash
       - -c
       - |
-        trap 'kill $(jobs -p) 2>/dev/null' TERM INT
-        python -m app.scheduler &
-        arq app.worker.WorkerSettings &
+        stopping=0
+        pids=()
+        forward() {
+          stopping=1
+          kill -TERM "$${pids[@]}" 2>/dev/null
+        }
+        trap forward TERM INT
+        for cmd in "$$@"; do
+          $$cmd &
+          pids+=("$$!")
+        done
+        # 자식을 띄우는 사이에 신호가 왔으면 그때는 전달할 대상이 없었다 — 지금 전달한다.
+        if [ "$$stopping" = 1 ]; then forward; fi
+        # 자식이 다 끝날 때까지 기다린다. wait는 trap이 걸린 신호가 오면 중간에 돌아오므로,
+        # 살아 있는(또는 아직 거두지 않은) 자식이 있는 동안 되풀이한다.
+        wait_all() {
+          for pid in "$${pids[@]}"; do
+            while kill -0 "$$pid" 2>/dev/null; do wait "$$pid"; done
+          done
+        }
+        # 자식 하나가 끝나거나 신호가 올 때까지 기다린다.
         wait -n
-        echo "scheduler 또는 arq 프로세스가 종료됨 — 컨테이너를 내린다" >&2
-        kill $(jobs -p) 2>/dev/null
+        if [ "$$stopping" = 1 ]; then
+          wait_all
+          exit 0
+        fi
+        echo "scheduler 또는 arq 프로세스가 스스로 종료됨 — 컨테이너를 내린다" >&2
+        kill -TERM "$${pids[@]}" 2>/dev/null
+        wait_all
+        # 정리하는 사이에 종료 요청이 왔으면 요청된 종료로 본다.
+        if [ "$$stopping" = 1 ]; then exit 0; fi
         exit 1
+      - supervise
+      - python -m app.scheduler
+      - arq app.worker.WorkerSettings
+    # SIGTERM 뒤 SIGKILL까지의 시간. Arq는 SIGTERM을 받으면 실행 중인 잡을 취소하고(그 잡은
+    # 나중에 다시 돈다) on_shutdown으로 HTTP 클라이언트·DB 풀을 닫는다 — 몇 초면 끝난다.
+    # 30분짜리 잡이 끝나기를 기다리는 값이 아니다. Docker 기본값(10초)보다 넉넉히 둔 것.
+    stop_grace_period: 30s
+    healthcheck:
+      # Arq 워커가 주기적으로 Redis에 쓰는 health check 키를 읽는다(키가 없으면 실패).
+      # 키는 워커가 뜨자마자 쓰이므로 잡이 한 번도 돌지 않았어도 통과한다. 주기는
+      # WorkerSettings.health_check_interval(60초), 키의 만료는 주기 + 1초다 — 워커의 폴링
+      # 루프가 멈추거나 Redis에 닿지 못하면 약 1분 뒤부터 실패한다.
+      # 보는 것은 arq뿐이다. 스케줄러가 죽은 경우는 위 감시 스크립트가 컨테이너를 내린다.
+      # 검사 한 번이 앱 모듈을 import하는 파이썬 프로세스라(약 1초) 간격을 30초로 둔다.
+      # retries 3: 키가 만료되고 다시 쓰이는 사이(1초 안팎)에 걸린 검사 한 번은 넘긴다.
+      test: ["CMD", "arq", "--check", "app.worker.WorkerSettings"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     environment:
       <<: *lede-env
       # 컨테이너에서 host의 Ollama 접근 (host의 localhost:11434)
@@ -101,3 +198,4 @@ services:
 
 volumes:
   pgdata:
+  redisdata:

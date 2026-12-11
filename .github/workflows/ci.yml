@@ -42,6 +42,59 @@ jobs:
       - name: Docker image builds
         run: docker build -t lede:ci .
 
+  # 성공 기준 1(`docker compose up -d --build` 한 줄로 전체 스택 기동, DESIGN §9)을 머지 전에
+  # 지킨다. 이미지가 빌드되는 것(위 test 잡)만으로는 compose 파일의 오류, 기동 순서,
+  # worker 컨테이너의 감시 스크립트가 깨져도 드러나지 않는다.
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # 빠른 길과 똑같이 시작한다(README): .env.example을 그대로 복사. LLM·이메일은 fake다.
+      # 따라잡기만 끈다 — 켜 두면 예정 시각 뒤에 도는 CI가 실제 RSS 피드를 부른다.
+      - name: Prepare .env
+        run: |
+          cp .env.example .env
+          sed -i 's/^SCHEDULE_CATCH_UP=.*/SCHEDULE_CATCH_UP=false/' .env
+          grep -q '^SCHEDULE_CATCH_UP=false$' .env
+
+      - name: Compose file is valid
+        run: docker compose config -q
+
+      # 스택을 띄우지 않고 감시 스크립트의 신호 처리만 본다(대역 자식 프로세스).
+      - name: Worker supervisor script
+        run: bash scripts/test_supervisor.sh
+
+      # --wait: 모든 서비스가 healthy(healthcheck 기준)가 될 때까지 기다리고, 못 되면 실패한다.
+      - name: Stack comes up healthy
+        run: docker compose up -d --build --wait --wait-timeout 300
+
+      - name: API answers
+        run: |
+          curl -fsS --retry 5 --retry-delay 2 --retry-connrefused http://localhost:8000/health
+          curl -fsS http://localhost:8000/health/ready
+          docker compose ps
+
+      # `docker stop`과 같은 경로: 감시 스크립트가 신호를 전달하고 기다린 뒤 0으로 끝나야 한다.
+      # 137이면 stop_grace_period 안에 끝나지 못해 SIGKILL된 것이다.
+      - name: Worker stops gracefully
+        run: |
+          docker compose stop worker
+          code=$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq worker)")
+          echo "worker exit code: $code"
+          test "$code" -eq 0
+
+      - name: Logs (실패했을 때만)
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
   integration:
     runs-on: ubuntu-latest
     services:
