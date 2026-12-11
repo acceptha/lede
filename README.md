@@ -59,6 +59,7 @@ flowchart TD
 cp .env.example .env          # 필요 시 값 수정 (LLM_PROVIDER 등)
 docker compose up -d --build  # postgres + redis + migrate(1회) + app + worker(+scheduler)
 ```
+- `.env`가 없으면 compose가 `env file ... .env not found`로 멈춥니다 — 첫 줄(`cp .env.example .env`)을 먼저 실행하세요. 기본값 그대로 뜹니다.
 - `migrate` 단계가 **마이그레이션(alembic) + seed**를 먼저 수행하고, 성공하면 app과 worker가 뜹니다. worker 컨테이너는 스케줄러(별도 프로세스)와 Arq 워커를 함께 띄우며, 둘 중 하나가 죽으면 컨테이너가 재시작됩니다.
 - 스케줄러는 예정 시각(`SCHEDULE_HOUR`, 기본 08:00 KST)을 **지나서 뜨면 오늘 분을 바로 한 번** 겁니다(예정 시각 무렵의 재시작으로 그날 실행을 잃지 않기 위한 따라잡기). 같은 날 다시 띄워도 한 번만 돕니다. 원치 않으면 `.env`에 `SCHEDULE_CATCH_UP=false`.
 - host의 5433(Postgres)·6379(Redis) 포트가 이미 쓰이고 있으면 `.env`의 `POSTGRES_HOST_PORT`·`REDIS_HOST_PORT`로 옮깁니다.
@@ -73,7 +74,7 @@ docker compose up -d --build  # postgres + redis + migrate(1회) + app + worker(
 | `ollama` | $0 (로컬) | `ollama pull exaone3.5:2.4b` — [docs/OLLAMA.md](docs/OLLAMA.md) 참고 |
 | `anthropic` | 유료 | `ANTHROPIC_API_KEY` 설정 (Claude Haiku) |
 
-> 한국어 콘텐츠라 로컬은 한국어 특화 **EXAONE 3.5**를 기본 모델로 둡니다. 컨테이너에서 host의 Ollama를 쓰도록 `OLLAMA_BASE_URL=http://host.docker.internal:11434`로 연결됩니다.
+> 한국어 콘텐츠라 로컬은 한국어 특화 **EXAONE 3.5**를 기본 모델로 둡니다. worker 컨테이너는 `.env`의 `OLLAMA_BASE_URL`(host에서 직접 돌릴 때의 값) 대신 host의 Ollama(`http://host.docker.internal:11434`)로 연결됩니다. 다른 주소를 쓰려면 `.env`의 `OLLAMA_DOCKER_BASE_URL`로 바꿉니다.
 
 ---
 

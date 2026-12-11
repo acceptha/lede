@@ -15,6 +15,7 @@ import feedparser
 import httpx
 from pydantic import BaseModel
 
+from app.config import DEFAULT_COLLECT_FETCH_TIMEOUT_SECONDS, DEFAULT_COLLECT_MAX_FEED_BYTES
 from app.text import html_to_text
 
 logger = logging.getLogger("lede.collect.rss")
@@ -25,7 +26,9 @@ logger = logging.getLogger("lede.collect.rss")
 DEFAULT_TIMEOUT = 15.0
 
 # 피드 한 건의 상한 두 가지. 운영 값은 설정에서 온다(app/config.py
-# collect_max_feed_bytes·collect_fetch_timeout_seconds) — 아래는 같은 값의 기본값이다.
+# collect_max_feed_bytes·collect_fetch_timeout_seconds). 아래 두 이름은 그 설정의 기본값을
+# 그대로 가리킨다 — 숫자의 정의는 app/config.py 한 곳이고, 여기서는 fetch_feed의 인자
+# 기본값으로 쓴다. 가져오는 것은 상수뿐이다(전역 설정 객체는 여전히 읽지 않는다).
 #
 # 크기 상한(압축을 푼 뒤 기준) 5 MB. 실측:
 # - feedparser의 최대 메모리는 문서 크기의 약 4.2배다. 현실적인 큰 피드(50건 × 8,500자,
@@ -34,11 +37,11 @@ DEFAULT_TIMEOUT = 15.0
 # - httpx는 gzip을 알아서 풀기 때문에, 상한이 없으면 압축 폭탄이 그대로 메모리에 펼쳐진다.
 # 5 MB는 측정한 가장 큰 현실적 피드(0.63 MB)의 약 8배 — 정상 피드는 걸리지 않고, 걸려도
 # 파싱 메모리가 약 21 MB(5 × 4.2)에서 멈춘다.
-DEFAULT_MAX_FEED_BYTES = 5 * 1024 * 1024
+DEFAULT_MAX_FEED_BYTES = DEFAULT_COLLECT_MAX_FEED_BYTES
 # 전체 시간 상한 30초. 바이트를 조금씩 흘리는 서버는 읽기 타임아웃(15초)에 걸리지 않아
 # 잡 타임아웃(1800초, app/worker.py)까지 수집을 붙잡을 수 있고, 그러면 그날 다이제스트를
 # 잃는다. 소스당 최악은 30초 × COLLECT_MAX_TRIES + 백오프로 묶인다.
-DEFAULT_TOTAL_TIMEOUT = 30.0
+DEFAULT_TOTAL_TIMEOUT = DEFAULT_COLLECT_FETCH_TIMEOUT_SECONDS
 
 # 일부 피드(토스 등)는 비표준 UA를 차단 → 브라우저형 UA로 공개 RSS를 정상 수신.
 USER_AGENT = (
@@ -142,7 +145,7 @@ async def fetch_feed(
 
     두 값은 워커가 설정(COLLECT_MAX_FEED_BYTES·COLLECT_FETCH_TIMEOUT_SECONDS)에서 꺼내
     넘긴다. 여기서는 전역 설정을 읽지 않는다 — 기본값은 설정 없이 부르는 쪽(scripts/,
-    테스트)을 위한 것이고 app/config.py의 기본값과 같다(tests/test_config.py가 고정).
+    테스트)을 위한 것이고 app/config.py의 기본값 상수를 그대로 쓴다.
     """
     try:
         async with asyncio.timeout(total_timeout):

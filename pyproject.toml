@@ -7,6 +7,9 @@ dependencies = [
     "fastapi>=0.111",
     "uvicorn[standard]>=0.30",
     "arq>=0.26",
+    # app/scheduler.py가 redis.exceptions를 직접 import한다. arq를 거쳐 설치되지만, 직접
+    # 쓰는 패키지는 직접 선언한다 — arq가 의존성을 바꾸면 조용히 사라진다.
+    "redis>=5.0",
     "apscheduler>=3.10",
     "sqlalchemy[asyncio]>=2.0",
     "asyncpg>=0.29",
