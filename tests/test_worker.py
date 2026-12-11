@@ -8,6 +8,7 @@
 import asyncio
 import contextlib
 import inspect
+import itertools
 import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -23,6 +24,7 @@ from app.digest.pipeline import DigestResult
 from app.email.sender import EmailError
 from app.embedding.pipeline import EmbedResult
 from app.embedding.provider import EmbeddingError
+from app.logging_config import ERROR_TEXT_LIMIT, RunContextFilter, current_run_context
 from app.summarize.pipeline import SummarizeResult
 
 # run_pipeline 테스트는 단계 잡을 가짜로 바꾼다. 진짜 summarize_pending이 필요한 테스트용.
@@ -481,7 +483,8 @@ async def test_embed_pending_returns_dict(monkeypatch):
     monkeypatch.setattr(w, "embed_pending_summaries", fake)
     result = await w.embed_pending(_ctx(embed_batch_limit=7))
 
-    assert result == {"embedded": 3, "failed_batches": 1}
+    # 건수 키만 본다 — 호출 횟수·지연 합계 키는 본체 쪽 테스트의 몫이다
+    assert result | {"embedded": 3, "failed_batches": 1} == result
     # 본체에는 기본값이 없다 — 상한은 ctx의 설정에서 건너가야 한다.
     # 빠지면 밀린 요약 전부가 한 잡에 실린다(상한이 없던 때의 동작).
     assert seen == {"batch_limit": 7}
@@ -604,7 +607,9 @@ async def test_summarize_without_rate_limit_returns_result(monkeypatch):
         "deadletter_max_attempts": 2,
         "deadletter_retry_interval": timedelta(hours=6),  # 설정은 시간, 본체는 timedelta
     }
-    assert result == {
+    # 잡이 읽는 키(재시도·다이제스트 판단·pipeline_done의 problems)가 그대로 실려야 한다.
+    # LLM 사용량 합계 키는 본체 쪽 테스트의 몫이라 여기서 고정하지 않는다.
+    expected = {
         "summarized": 2,
         "cached_skipped": 0,
         "failed": 1,
@@ -614,6 +619,7 @@ async def test_summarize_without_rate_limit_returns_result(monkeypatch):
         "config_error": False,
         "skipped_concurrent": False,
     }
+    assert result | expected == result
 
 
 async def test_summarize_skipped_for_concurrent_run_is_reported_not_retried(monkeypatch):
@@ -805,3 +811,308 @@ def test_run_pipeline_keeps_its_result_for_a_day_but_others_do_not():
     assert pipeline.name == "run_pipeline"  # 스케줄러가 이 이름으로 건다
     assert pipeline.keep_result_s == 86_400
     assert "keep_result" not in get_kwargs(w.WorkerSettings)
+
+
+# --- 관측: 실행 문맥, pipeline_started / pipeline_done, digest_done (DESIGN §8) ---
+
+
+@pytest.fixture
+def run_log():
+    """lede.* 로거의 모든 수준 레코드를, 운영 핸들러와 같은 필터(실행 문맥)를 거쳐 모은다.
+
+    lede_log와 다른 점: INFO도 받고(로거 수준을 테스트 동안 INFO로 둔다 — setup_logging이
+    불리지 않은 채로는 루트의 WARNING이 적용된다), 문맥 필드가 레코드에 실린다.
+    """
+    log = _LedeLog()
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            log.records.append(record)
+
+    handler = _Collect()
+    handler.addFilter(RunContextFilter())
+    logger = logging.getLogger("lede")
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    yield log
+    logger.removeHandler(handler)
+    logger.setLevel(level)
+
+
+def _fake_clock(monkeypatch, step: float = 0.25) -> None:
+    """워커의 시계를 "부를 때마다 step초 흐르는" 가짜로 바꾼다 — 소요 시간이 정해진 값이 된다."""
+    ticks = itertools.count()
+    monkeypatch.setattr(w, "_monotonic", lambda: next(ticks) * step)
+
+
+def _arq_ctx(job_id: str, job_try: int = 1, **settings_overrides) -> dict:
+    """Arq가 잡에 넘기는 ctx처럼 job_id까지 실은 것 (arq/worker.py run_job의 job_ctx)."""
+    return _ctx(job_try=job_try, **settings_overrides) | {"job_id": job_id, "redis": FakeRedis()}
+
+
+async def test_pipeline_logs_start_and_done_with_run_context_and_durations(monkeypatch, run_log):
+    _patch_steps(monkeypatch)
+    _fake_clock(monkeypatch)
+
+    result = await w.run_pipeline(_arq_ctx("pipeline:2026-12-10", job_try=2), "2026-12-10")
+
+    [started] = _events(run_log, "pipeline_started")
+    [done] = _events(run_log, "pipeline_done")
+    for record in (started, done):  # 한 실행의 줄들을 묶는 값이 모든 줄에 실린다
+        assert record.job == "run_pipeline"
+        assert record.job_id == "pipeline:2026-12-10"
+        assert record.job_try == 2
+        assert record.digest_date == "2026-12-10"
+    assert (started.scoring_strategy, started.max_tries) == ("jaccard", w.MAX_TRIES)
+    # 시계를 부를 때마다 0.25초: 단계마다 시작·끝 한 번씩 = 250ms. 건너뛴 임베딩은 키가 없다
+    assert done.stage_ms == {"collect": 250, "summarize": 250}
+    assert done.duration_ms == 1250  # 시작 1 + 단계 2×2 + 끝 1 = 여섯 번째 호출
+    assert done.levelno == logging.INFO
+    assert done.problems == []
+    assert done.digest == {
+        "job_id": "digest:2026-12-10",
+        "digest_date": "2026-12-10",
+        "enqueued": True,
+    }
+    # 잡 결과(Redis에 24시간 남는다)에도 같은 값이 실린다
+    assert result["stage_ms"] == done.stage_ms
+    assert result["duration_ms"] == done.duration_ms
+
+
+async def test_pipeline_done_times_the_embed_stage_when_it_runs(monkeypatch, run_log):
+    _patch_steps(monkeypatch)
+    await w.run_pipeline(_arq_ctx("p", scoring_strategy="embedding"), "2026-12-10")
+
+    [done] = _events(run_log, "pipeline_done")
+    assert set(done.stage_ms) == {"collect", "summarize", "embed"}
+    assert all(isinstance(ms, int) and ms >= 0 for ms in done.stage_ms.values())
+    assert isinstance(done.duration_ms, int)
+
+
+@pytest.mark.parametrize(
+    ("summarize", "problems"),
+    [
+        (
+            {"summarized": 0, "deferred": 7, "config_error": True},
+            ["summarize_config_error", "summarize_deferred"],
+        ),
+        ({"summarized": 2, "failed": 1}, ["summarize_failed"]),
+        (
+            {"summarized": 1, "rate_limited": True, "deferred": 3},
+            ["summarize_rate_limited", "summarize_deferred"],
+        ),
+    ],
+    ids=["config_error", "dead_letter", "rate_limited_on_last_try"],
+)
+async def test_pipeline_done_is_a_warning_when_the_run_left_something_to_look_at(
+    monkeypatch, run_log, summarize, problems
+):
+    # 잡은 끝까지 갔다(다이제스트도 건다). 하지만 하루 한 줄인 요약 줄이 늘 INFO면
+    # "WARNING 이상만 보기"로는 이런 날을 고를 수 없다.
+    async def degraded(ctx):
+        return summarize
+
+    _patch_steps(monkeypatch, summarize=degraded)
+    ctx = _arq_ctx("p")
+    await w.run_pipeline(ctx, "2026-12-10")
+
+    [done] = _events(run_log, "pipeline_done")
+    assert done.levelno == logging.WARNING
+    assert done.problems == problems
+    assert len(ctx["redis"].calls) == 1
+
+
+async def test_pipeline_done_counts_failed_sources_and_embed_batches_as_problems(
+    monkeypatch, run_log
+):
+    _patch_steps(monkeypatch)
+
+    async def collect(ctx):
+        return {"new": 1, "failed": 1}
+
+    async def embed(ctx):
+        return {"embedded": 0, "failed_batches": 2}
+
+    monkeypatch.setattr(w, "collect_feeds", collect)
+    monkeypatch.setattr(w, "embed_pending", embed)
+    await w.run_pipeline(_arq_ctx("p", scoring_strategy="embedding"), "2026-12-10")
+
+    [done] = _events(run_log, "pipeline_done")
+    assert done.problems == ["collect_failed", "embed_failed_batches"]
+
+
+async def test_pipeline_failure_log_bounds_the_error_and_says_where_it_stopped(
+    monkeypatch, run_log
+):
+    # DBAPIError의 문구에는 SQL과 파라미터 조각이 실린다 — 다른 곳과 같은 상한으로 자른다.
+    async def crash(ctx):
+        raise RuntimeError("INSERT INTO contents ... " + "p" * 10_000)
+
+    _patch_steps(monkeypatch, summarize=crash)
+    _fake_clock(monkeypatch)
+
+    with pytest.raises(RuntimeError):
+        await w.run_pipeline(_arq_ctx("pipeline:2026-12-10"), "2026-12-10")
+
+    [record] = _events(run_log, "pipeline_failed_digest_enqueued")
+    assert len(record.error) == ERROR_TEXT_LIMIT
+    assert record.error.startswith("RuntimeError: INSERT INTO contents")
+    assert record.stage_ms == {"collect": 250, "summarize": 250}  # 마지막 키가 실패한 단계
+    assert record.duration_ms == 1250
+    assert record.job_id == "pipeline:2026-12-10"
+    assert _events(run_log, "pipeline_done") == []  # 끝까지 가지 못한 실행에는 없다
+
+
+async def test_stage_logs_inside_the_pipeline_belong_to_the_pipeline_run(monkeypatch, run_log):
+    # run_pipeline이 단계 잡을 직접 부를 때는 문맥을 새로 열지 않는다 — 요약 본체가 남기는
+    # 줄(dead-letter, LLM 사용량)이 그 파이프라인 실행의 job_id로 묶여야 한다.
+    _patch_steps(monkeypatch)
+    monkeypatch.setattr(w, "summarize_pending", _REAL_SUMMARIZE_PENDING)
+
+    async def body(session, provider, **kwargs):
+        logging.getLogger("lede.summarize").warning("x", extra={"event": "from_body"})
+        return SummarizeResult(summarized=1)
+
+    monkeypatch.setattr(w, "summarize_pending_contents", body)
+    await w.run_pipeline(_arq_ctx("pipeline:2026-12-10"), "2026-12-10")
+
+    [record] = _events(run_log, "from_body")
+    assert (record.job, record.job_id) == ("run_pipeline", "pipeline:2026-12-10")
+    assert record.digest_date == "2026-12-10"
+
+
+async def test_stage_job_run_on_its_own_opens_its_own_context(monkeypatch, run_log):
+    async def body(session, provider, **kwargs):
+        logging.getLogger("lede.summarize").warning("x", extra={"event": "from_body"})
+        return SummarizeResult(summarized=1)
+
+    monkeypatch.setattr(w, "summarize_pending_contents", body)
+    await w.summarize_pending(_arq_ctx("manual-uuid", job_try=3))
+
+    [record] = _events(run_log, "from_body")
+    assert (record.job, record.job_id, record.job_try) == ("summarize_pending", "manual-uuid", 3)
+    assert not hasattr(record, "digest_date")  # 날짜가 없는 잡
+
+
+async def test_run_context_is_cleared_after_a_job_however_it_ends(monkeypatch):
+    # 태스크를 거치지 않고 직접 부른 경우에도 다음 호출로 새지 않는다(성공·예외·Retry·취소).
+    real_digest = w.build_and_send_digest  # _patch_steps가 "불리면 실패"로 바꾸기 전에
+    _patch_steps(monkeypatch)
+    await w.run_pipeline(_arq_ctx("a"), "2026-12-10")
+    assert current_run_context() == {}
+
+    for error in (ValueError("bug"), Retry(defer=1), asyncio.CancelledError()):
+
+        async def fail(ctx, error=error):
+            raise error
+
+        monkeypatch.setattr(w, "summarize_pending", fail)
+        with pytest.raises(type(error)):
+            await w.run_pipeline(_arq_ctx("b"), "2026-12-10")
+        assert current_run_context() == {}
+
+    _patch_digest(monkeypatch, EmailError("ses down"))
+    with pytest.raises(Retry):
+        await real_digest(_arq_ctx("digest:2026-12-10"), "2026-12-10")
+    assert current_run_context() == {}
+
+
+async def test_two_jobs_running_concurrently_keep_their_own_context(monkeypatch, run_log):
+    # Arq는 잡마다 태스크를 만든다(arq/worker.py run_job) — gather도 그렇다. 두 다이제스트
+    # 잡이 번갈아 돌며 남기는 줄에 상대의 job_id·digest_date가 섞이지 않아야 한다.
+    both_inside = asyncio.Barrier(2)
+
+    async def body(session, *, digest_date, **kwargs):
+        await both_inside.wait()  # 둘 다 문맥을 연 뒤에야 로그를 남긴다
+        for _ in range(3):
+            logging.getLogger("lede.digest").warning(
+                "x", extra={"event": "from_body", "expected": digest_date.isoformat()}
+            )
+            await asyncio.sleep(0)
+        return DigestResult(status="skipped_no_items")
+
+    monkeypatch.setattr(w, "build_and_send", body)
+
+    await asyncio.gather(
+        w.build_and_send_digest(_arq_ctx("digest:2026-12-10"), "2026-12-10"),
+        w.build_and_send_digest(_arq_ctx("digest:2026-12-11", job_try=3), "2026-12-11"),
+    )
+
+    lines = _events(run_log, "from_body") + _events(run_log, "digest_done")
+    assert len(lines) == 8
+    for record in lines:
+        expected = getattr(record, "expected", record.digest_date)
+        assert record.digest_date == expected
+        assert record.job_id == f"digest:{expected}"
+        assert record.job_try == (3 if expected == "2026-12-11" else 1)
+    assert current_run_context() == {}  # 잡을 띄운 쪽에는 남지 않는다
+
+
+@pytest.mark.parametrize(
+    ("result", "level", "fields"),
+    [
+        (
+            DigestResult(status="sent", digest_id=7, items=3, resent=2),
+            logging.INFO,
+            {"status": "sent", "digest_id": 7, "items": 3, "resent": 2},
+        ),
+        (
+            DigestResult(status="already_sent", digest_id=7),
+            logging.INFO,
+            {"status": "already_sent", "digest_id": 7, "items": 0, "resent": 0},
+        ),
+        (  # 매칭 0건인 날 — digests 행도 없다. 이 줄이 "왜 메일이 안 왔는가"의 유일한 기록
+            DigestResult(status="skipped_no_items"),
+            logging.INFO,
+            {"status": "skipped_no_items", "digest_id": None, "items": 0, "resent": 0},
+        ),
+        (  # 잡은 성공으로 끝나지만 seed를 넣기 전에는 메일이 영영 안 나간다 → ERROR
+            DigestResult(status="no_seed_user"),
+            logging.ERROR,
+            {"status": "no_seed_user", "digest_id": None, "items": 0, "resent": 0},
+        ),
+    ],
+    ids=["sent", "already_sent", "skipped_no_items", "no_seed_user"],
+)
+async def test_digest_job_logs_its_outcome(monkeypatch, run_log, result, level, fields):
+    _patch_digest(monkeypatch, result)
+    _fake_clock(monkeypatch)
+
+    await w.build_and_send_digest(_arq_ctx("digest:2026-12-10", job_try=2), "2026-12-10")
+
+    [done] = _events(run_log, "digest_done")
+    assert done.levelno == level
+    assert {key: getattr(done, key) for key in fields} == fields
+    assert done.duration_ms == 250
+    # 날짜·잡 식별자는 실행 문맥에서 온다
+    assert done.digest_date == "2026-12-10"
+    assert (done.job, done.job_id, done.job_try) == (
+        "build_and_send_digest",
+        "digest:2026-12-10",
+        2,
+    )
+
+
+async def test_digest_job_that_retries_logs_no_outcome_yet(monkeypatch, run_log):
+    _patch_digest(monkeypatch, EmailError("ses down"))
+    with pytest.raises(Retry):
+        await w.build_and_send_digest(_arq_ctx("digest:2026-12-10"), "2026-12-10")
+    assert _events(run_log, "digest_done") == []
+    assert _events(run_log, "digest_failed") == []
+
+
+async def test_digest_job_logs_failure_when_retries_are_used_up(monkeypatch, run_log):
+    # Arq도 이 예외를 남기지만 그 줄은 워커의 태스크에서 찍혀 실행 문맥이 없다.
+    _patch_digest(monkeypatch, EmailError("ses down " + "x" * 10_000))
+    with pytest.raises(EmailError):
+        await w.build_and_send_digest(
+            _arq_ctx("digest:2026-12-10", job_try=w.MAX_TRIES), "2026-12-10"
+        )
+
+    [failed] = _events(run_log, "digest_failed")
+    assert failed.levelno == logging.ERROR
+    assert failed.error.startswith("EmailError: ses down")
+    assert len(failed.error) == ERROR_TEXT_LIMIT
+    assert (failed.digest_date, failed.job_try) == ("2026-12-10", w.MAX_TRIES)
+    assert _events(run_log, "digest_done") == []

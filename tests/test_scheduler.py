@@ -5,6 +5,7 @@ enqueue_daily_pipeline이 "무슨 이름의 잡을 어떤 인자로" 등록하�
 """
 
 import inspect
+import logging
 from datetime import UTC, date, datetime
 
 import pytest
@@ -364,3 +365,37 @@ async def test_scheduled_run_success_does_not_signal():
 
     assert gave_up == []
     assert len(queue.calls) == 1
+
+
+# --- 큐 등록 로그: event와 구조화 필드 ---------------------------------------
+
+
+def _scheduler_events(caplog, event: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "event", None) == event]
+
+
+async def test_enqueue_logs_event_with_job_id_and_date_as_fields(caplog):
+    # job id가 메시지 문장 안에 있으면 파싱해야 꺼낼 수 있다. 필드로 두면 워커 쪽 줄의
+    # job_id(실행 문맥)와 같은 키로 이어진다.
+    with caplog.at_level("INFO", logger="lede.scheduler"):
+        await enqueue_daily_pipeline(FakeQueue(), _settings("Asia/Seoul"), now=NOW)
+
+    [record] = _scheduler_events(caplog, "pipeline_enqueued")
+    assert record.getMessage() == "pipeline_enqueued"  # 메시지는 이벤트 이름뿐
+    assert record.job_id == pipeline_job_id("2026-12-10")
+    assert record.digest_date == "2026-12-10"
+    assert record.enqueued is True
+
+
+async def test_duplicate_enqueue_is_logged_as_not_enqueued(caplog):
+    class _NoneQueue(FakeQueue):  # Arq가 같은 id를 만났을 때처럼 None을 돌려준다
+        async def enqueue_job(self, function, *args, **kwargs):
+            await super().enqueue_job(function, *args, **kwargs)
+            return None
+
+    with caplog.at_level("INFO", logger="lede.scheduler"):
+        await enqueue_daily_pipeline(_NoneQueue(), _settings("Asia/Seoul"), now=NOW)
+
+    [record] = _scheduler_events(caplog, "pipeline_enqueued")
+    assert record.enqueued is False
+    assert record.job_id == pipeline_job_id("2026-12-10")
