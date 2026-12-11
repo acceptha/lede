@@ -5,10 +5,14 @@ DESIGN §5·§9가 약속하는 동작을 실제 Postgres + 가짜 provider로 �
 """
 
 import asyncio
+import contextlib
+import logging
 from datetime import UTC, date, datetime, timedelta
 
+import httpx
 import pytest
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.collect.pipeline import CollectSummary, collect_all_sources
@@ -25,21 +29,22 @@ from app.db.models import (
     User,
     UserInterest,
 )
-from app.deadletter.repository import SqlDeadLetterRepository
-from app.digest.pipeline import DigestResult, build_and_send
+from app.deadletter.repository import MAX_ERROR_CHARS, SqlDeadLetterRepository
+from app.digest.pipeline import DigestLockTimeoutError, DigestResult, build_and_send
 from app.email.sender import EmailError
 from app.email.senders.fake import FakeEmailSender
 from app.embedding.pipeline import EmbedResult, embed_pending_summaries
 from app.embedding.provider import EmbeddingError
 from app.embedding.providers.fake import FakeEmbeddingProvider
-from app.llm.provider import LLMError, LLMRateLimitError, LLMTransientError
+from app.llm.provider import LLMConfigError, LLMError, LLMRateLimitError, LLMTransientError
+from app.llm.providers.ollama import OllamaProvider
 from app.llm.schema import LLMSummary
 from app.summarize.pipeline import (
     TRANSIENT_ABORT_AFTER,
     SummarizeResult,
     summarize_pending_contents,
 )
-from app.summarize.repository import SUMMARIZE_LOCK_KEY
+from app.summarize.repository import SUMMARIZE_LOCK_KEY, SummaryRepository
 from tests.integration.conftest import capture_statements
 from tests.integration.test_db_embedding import _vec
 
@@ -48,6 +53,42 @@ pytestmark = pytest.mark.integration
 NOW = datetime(2026, 12, 10, 0, 0, tzinfo=UTC)
 TODAY = date(2026, 12, 10)
 EMAIL = "me@example.com"
+
+
+class _LedeLog:
+    """'lede' 로거에 직접 붙여 모은 레코드. caplog과 같은 모양(records, at_level)으로 쓴다."""
+
+    def __init__(self) -> None:
+        self.records: list[logging.LogRecord] = []
+
+    def at_level(self, level: str, logger: str | None = None) -> contextlib.nullcontext[None]:
+        return contextlib.nullcontext()  # 핸들러가 이미 WARNING 이상을 전부 받는다
+
+
+def _events(log: "_LedeLog", event: str) -> list[logging.LogRecord]:
+    """모은 레코드 중 extra의 event가 일치하는 것만."""
+    return [r for r in log.records if getattr(r, "event", "") == event]
+
+
+@pytest.fixture
+def lede_log():
+    """lede.* 로거의 WARNING 이상 레코드를 모은다.
+
+    caplog을 쓰지 않는 이유: 다른 테스트가 app.main을 import하면 setup_logging이 'lede'
+    로거의 propagate를 끈다. caplog은 루트 로거에서 받으므로 실행 순서에 따라 레코드가
+    보이기도 안 보이기도 한다(tests/test_rss.py의 rss_log와 같은 이유·같은 방식).
+    """
+    log = _LedeLog()
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            log.records.append(record)
+
+    handler = _Collect(level=logging.WARNING)
+    logger = logging.getLogger("lede")
+    logger.addHandler(handler)
+    yield log
+    logger.removeHandler(handler)
 
 
 # --- 시드 헬퍼 ---------------------------------------------------------------
@@ -725,6 +766,83 @@ async def test_earlier_source_is_committed_when_later_source_crashes(db_session,
     assert urls == {"https://e.com/a", "https://e.com/b"}
 
 
+async def test_database_error_in_one_source_does_not_block_later_sources(
+    db_session, verify_session, monkeypatch
+):
+    """한 소스의 글을 DB가 거부해도 그 소스만 실패로 세고 다음 소스는 수집·커밋된다.
+
+    거부는 실제 Postgres가 낸다: 파싱 단계의 정리(parse_feed)를 건너뛰도록 sink에서 제목에
+    NUL을 넣는다. 첫 소스의 첫 글은 멀쩡히 INSERT된 뒤 둘째 글에서 터지므로, 실패한
+    트랜잭션을 롤백하지 않으면 다음 소스의 첫 문부터 "current transaction is aborted"다.
+    """
+    from app.collect import pipeline as collect_pipeline
+    from app.collect.repository import SqlContentSink
+
+    bad = await _seed_source(db_session, "http://bad/feed")  # id가 작아 먼저 수집된다
+    good = await _seed_source(db_session, "http://good/feed")
+    await db_session.commit()
+
+    class RejectedSink(SqlContentSink):
+        async def add_if_absent(self, *, source_id, title, **fields):
+            if source_id == bad and title == "B":
+                title = "B\x00"  # Postgres text는 NUL을 담지 못한다
+            return await super().add_if_absent(source_id=source_id, title=title, **fields)
+
+    fetched: list[str] = []
+
+    async def fetch(url: str) -> bytes:
+        fetched.append(url)
+        return FEED  # 두 소스가 같은 글을 싣는다
+
+    monkeypatch.setattr(collect_pipeline, "SqlContentSink", RejectedSink)
+    summary = await _collect(db_session, fetch)
+
+    assert summary == CollectSummary(sources=1, new=2, duplicate=0, failed=1)
+    assert fetched == ["http://bad/feed", "http://good/feed"]  # 같은 값은 다시 넣지 않는다
+    # 다른 커넥션에서 본다: 첫 소스는 먼저 넣은 글(A)까지 통째로 롤백됐고, 둘째 소스의 글은
+    # 커밋돼 있다. 같은 글인데 주인이 둘째 소스라는 것이 첫 소스 분이 남지 않았다는 증거다.
+    rows = (await verify_session.execute(select(Content.source_id, Content.title))).all()
+    assert sorted(rows) == [(good, "A"), (good, "B")]
+
+
+async def test_feed_entry_with_unstorable_characters_is_collected(db_session, verify_session):
+    """NUL·짝 없는 서로게이트가 든 글도 수집된다 — 그 글자만 빠지고, 수집이 죽지 않는다.
+
+    예전엔 이런 글 하나가 INSERT에서 DBAPIError(invalid byte sequence for encoding "UTF8":
+    0x00)를 내 뒤 소스 수집과 그날의 요약을 멈췄고, 글이 피드에 남아 있는 동안 매일 반복됐다.
+    """
+    await _seed_source(db_session)
+    await db_session.commit()
+    feed = b"""<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>
+<item><title>N&#0;UL</title><link>https://e.com/nul</link>
+<description>body&#0; one</description></item>
+<item><title>Raw\x00</title><link>https://e.com/raw</link>
+<description>body\x00 two</description></item>
+<item><title>Surrogate</title><link>https://e.com/surrogate</link>
+<description>body&#xD800; three</description></item>
+<item><title>Clean</title><link>https://e.com/clean</link>
+<description>body four</description></item>
+</channel></rss>"""
+
+    async def fetch(url: str) -> bytes:
+        return feed
+
+    summary = await _collect(db_session, fetch)
+    rerun = await _collect(db_session, fetch)
+
+    assert summary == CollectSummary(sources=1, new=4, duplicate=0, failed=0)
+    assert rerun == CollectSummary(sources=1, new=0, duplicate=4, failed=0)
+    rows = (
+        await verify_session.execute(select(Content.title, Content.content).order_by(Content.id))
+    ).all()
+    assert rows == [
+        ("NUL", "body one"),
+        ("Raw", "body two"),
+        ("Surrogate", "body three"),
+        ("Clean", "body four"),
+    ]
+
+
 async def test_collect_rerun_is_idempotent_and_stores_normalized_url(db_session):
     await _seed_source(db_session)
     await db_session.commit()
@@ -1018,6 +1136,7 @@ async def _send(session, sender, **overrides) -> DigestResult:
         strategy="jaccard",
         top_n=5,
         candidate_days=7,
+        lock_timeout_seconds=60.0,
     )
     params.update(overrides)
     return await build_and_send(session, **params)
@@ -1257,6 +1376,88 @@ async def test_overlapping_builds_for_different_dates_do_not_share_items(
     assert len(sender.sent) == 1
     listed = list(await verify_session.scalars(select(DigestItem.content_id)))
     assert sorted(listed) == sorted(ids)  # 글마다 정확히 한 번
+
+
+# --- 다이제스트: 락 대기 상한 --------------------------------------------------
+
+
+class HeldSender:
+    """발송에 들어가면 알리고, 풀어 줄 때까지 돌아오지 않는 sender.
+
+    "다른 실행이 락을 쥔 채 발송 중"인 순간을 시간에 기대지 않고 만든다.
+    """
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.sending = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def send(self, *, to: str, subject: str, text: str, html: str | None = None) -> None:
+        self.sending.set()
+        await self.release.wait()
+        self.sent.append(subject)
+
+
+async def test_lock_timeout_is_a_retryable_error_and_the_holder_is_unaffected(
+    db_session, db_engine, verify_session
+):
+    """락을 상한 안에 못 잡으면 재시도 가능한 오류로 끝나고, 락을 쥔 실행은 그대로 끝난다.
+
+    전에는 기다리는 문이라 끝이 잡 타임아웃(1,800초)이었다. 오류가 EmailError 계열이어야
+    잡이 결정론적 백오프로 재시도한다(app/worker.py build_and_send_digest).
+    """
+    await _seed_summarized(db_session, keywords=["docker"], key="m", published_at=NOW)
+    await _seed_user(db_session, ["docker"])
+    await db_session.commit()
+    maker = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    sender = HeldSender()
+
+    async def holder_run() -> DigestResult:
+        async with maker() as session:
+            return await _send(session, sender)
+
+    holder = asyncio.create_task(holder_run())
+    await asyncio.wait_for(sender.sending.wait(), timeout=5)  # 락을 쥐고 발송 중
+
+    async with maker() as late:
+        with pytest.raises(DigestLockTimeoutError) as excinfo:
+            await _send(late, FakeEmailSender(), lock_timeout_seconds=0.1)
+    # 발송 실패(EmailError)와는 다른 유형이다 — 잡이 둘을 함께 잡아 재시도로 옮긴다
+    assert not isinstance(excinfo.value, EmailError)
+    assert "0.1초" in str(excinfo.value)
+    # 못 잡은 쪽은 아무것도 만들지 않았다 — 락을 쥔 실행의 다이제스트는 아직 커밋 전
+    assert await _digest_rows(verify_session) == []
+
+    sender.release.set()
+    result = await asyncio.wait_for(holder, timeout=5)
+
+    assert result.status == "sent"
+    assert len(sender.sent) == 1
+    assert await _digest_rows(verify_session) == [(TODAY, "sent")]
+
+    # 재시도(잡이 백오프 뒤 다시 부른다): 그새 보냈으므로 already_sent — 두 번 보내지 않는다
+    retry_sender = FakeEmailSender()
+    async with maker() as retry:
+        retried = await _send(retry, retry_sender, lock_timeout_seconds=0.1)
+    assert retried.status == "already_sent"
+    assert retry_sender.sent == []
+
+
+async def test_lock_wait_within_the_bound_proceeds_after_the_holder(
+    db_session, db_engine, verify_session
+):
+    # 상한은 "정상적인 발송 한 번"보다 길다 — 그 안에 풀리면 오류 없이 이어서 처리한다.
+    await _seed_summarized(db_session, keywords=["docker"], key="m", published_at=NOW)
+    await _seed_user(db_session, ["docker"])
+    await db_session.commit()
+    sender = SlowSender(delay=0.3)
+
+    results = await _send_concurrently(
+        db_engine, sender, {"lock_timeout_seconds": 5.0}, {"lock_timeout_seconds": 5.0}
+    )
+
+    assert sorted(r.status for r in results) == ["already_sent", "sent"]
+    assert len(sender.sent) == 1
 
 
 # --- 다이제스트: 밀린 pending · 빈 다이제스트 · 후보 기간 기준 -----------------
@@ -1615,3 +1816,338 @@ async def test_jaccard_full_tie_is_cut_by_content_id(db_session, verify_session)
 async def test_missing_seed_user_is_reported_not_raised(db_session):
     result = await _send(db_session, FakeEmailSender())
     assert result == DigestResult(status="no_seed_user")
+
+
+# --- 요약: 설정·인증 오류는 글의 실패가 아니다 (DESIGN §5 "LLM 오류 분류") --------
+
+
+def _ollama(handler) -> OllamaProvider:
+    """가짜 전송을 단 진짜 Ollama provider — 상태 코드 분류부터 파이프라인까지 한 번에 본다."""
+    return OllamaProvider(transport=httpx.MockTransport(handler))
+
+
+async def test_missing_model_never_fills_dead_letters_and_stops_at_first_call(
+    db_session, verify_session
+):
+    """모델을 내려받지 않은 Ollama(404)로 나흘을 돌려도 dead-letter는 0건이다.
+
+    예전 동작: 404가 영구 오류라 글마다 attempts가 올라 사흘째에 전부 park되고, 나흘째부터는
+    실행마다 0건을 보고하며 멀쩡해 보였다 — 모델을 받은 뒤에도 그 글들은 요약되지 않았다.
+    """
+    await _seed_contents(db_session, 5)
+    calls = 0
+
+    def not_found(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(404, json={"error": "model 'exaone3.5:2.4b' not found"})
+
+    provider = _ollama(not_found)
+    try:
+        for day in range(4):
+            calls = 0
+            result = await _summarize(db_session, provider, now=NOW + NEXT_RUN * day)
+            # 첫 글에서 접는다 — 같은 답이 올 요청을 4번 더 보내지 않는다
+            assert calls == 1
+            assert result == SummarizeResult(deferred=5, config_error=True)
+            assert await _count(verify_session, DeadLetter) == 0
+    finally:
+        await provider.aclose()
+
+    # 모델을 받으면(설정을 고치면) 밀린 글이 전부 처리된다 — park된 글이 없다
+    recovered = await _summarize(db_session, ScriptedProvider([]), now=NOW + NEXT_RUN * 4)
+    assert recovered == SummarizeResult(summarized=5)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_auth_failure_stops_the_batch_without_dead_letters(db_session, status):
+    await _seed_contents(db_session, 4)
+    calls = 0
+
+    def rejected(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status, json={"error": "invalid api key"})
+
+    provider = _ollama(rejected)
+    try:
+        result = await _summarize(db_session, provider)
+    finally:
+        await provider.aclose()
+    assert calls == 1
+    assert result == SummarizeResult(deferred=4, config_error=True)
+    assert await _count(db_session, DeadLetter) == 0
+
+
+async def test_config_error_mid_batch_keeps_progress_and_logs_one_error(db_session, lede_log):
+    await _seed_contents(db_session, 4)
+    provider = ScriptedProvider(["ok", LLMConfigError("AuthenticationError: invalid x-api-key")])
+
+    with lede_log.at_level("WARNING", logger="lede.summarize"):
+        result = await _summarize(db_session, provider)
+
+    assert provider.call_count == 2
+    assert result == SummarizeResult(summarized=1, deferred=3, config_error=True)
+    errors = _events(lede_log, "summarize_config_error")
+    assert len(errors) == 1  # 글마다가 아니라 실행당 한 줄
+    assert errors[0].levelname == "ERROR"
+    assert "invalid x-api-key" in errors[0].error
+    assert errors[0].deferred == 3
+
+
+async def test_content_rejection_is_still_dead_lettered(db_session, verify_session):
+    """400(글 때문에 거부)은 여전히 그 글의 실패다 — 설정 오류로 뭉뚱그리지 않는다."""
+    ids = await _seed_contents(db_session, 2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "제목0" in request.content.decode():
+            return httpx.Response(400, json={"error": "bad request"})
+        body = '{"summary_lines": ["요약"], "keywords": ["k"]}'
+        return httpx.Response(200, json={"message": {"content": body}})
+
+    provider = _ollama(handler)
+    try:
+        result = await _summarize(db_session, provider)
+    finally:
+        await provider.aclose()
+    assert (result.summarized, result.failed, result.config_error) == (1, 1, False)
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 1)]
+
+
+# --- 요약: 실패 원인 로그 · 429의 retry-after -----------------------------------
+
+
+async def test_rate_limit_reports_retry_after_and_logs_the_cause(db_session, lede_log):
+    await _seed_contents(db_session, 3)
+    provider = ScriptedProvider(["ok", LLMRateLimitError("429 slow down", retry_after=42.0)])
+
+    with lede_log.at_level("WARNING", logger="lede.summarize"):
+        result = await _summarize(db_session, provider)
+
+    # 잡이 이 값을 재시도 대기의 하한으로 쓴다(app/retry.py rate_limit_delay)
+    assert (result.rate_limited, result.retry_after, result.deferred) == (True, 42.0, 2)
+    [record] = _events(lede_log, "summarize_rate_limited")
+    assert (record.retry_after, record.deferred) == (42.0, 2)
+    assert "429 slow down" in record.error
+
+
+async def test_transient_and_permanent_failures_are_logged_with_content_id(db_session, lede_log):
+    """결과에는 건수만 있다 — 어느 글이 왜 미뤄지고 실패했는지는 로그에만 남는다."""
+    ids = await _seed_contents(db_session, 3)
+    provider = ScriptedProvider(
+        [LLMTransientError("ReadTimeout: slow"), LLMError("invalid structured output: x"), "ok"]
+    )
+
+    with lede_log.at_level("WARNING", logger="lede.summarize"):
+        await _summarize(db_session, provider)
+
+    by_event = {getattr(r, "event", ""): r for r in lede_log.records}
+    transient = by_event["summarize_transient_error"]
+    assert (transient.content_id, transient.consecutive, transient.aborting) == (ids[0], 1, False)
+    assert "ReadTimeout" in transient.error
+    dead = by_event["summarize_dead_lettered"]
+    assert (dead.content_id, dead.stage) == (ids[1], "llm")
+    assert "invalid structured output" in dead.error
+    # 본문은 로그에 싣지 않는다
+    assert not any("본문" in str(vars(r)) for r in lede_log.records)
+
+
+async def test_log_and_stored_error_are_bounded_for_a_huge_error_message(
+    db_session, verify_session, lede_log
+):
+    """735 KB짜리 오류 문구가 와도 dead_letters.error는 2,000자, 로그는 500자다."""
+    await _seed_contents(db_session, 1)
+    huge = "invalid structured output: " + "e" * 735_000
+
+    with lede_log.at_level("WARNING", logger="lede.summarize"):
+        await _summarize(db_session, ScriptedProvider([LLMError(huge)]))
+
+    stored = await verify_session.scalar(select(DeadLetter.error))
+    assert len(stored) == MAX_ERROR_CHARS
+    assert stored.startswith("invalid structured output: eee")
+    [record] = _events(lede_log, "summarize_dead_lettered")
+    assert len(record.error) == 500
+
+
+async def test_failed_embedding_batch_logs_batch_range_and_error(db_session, lede_log):
+    for i in range(2):
+        await _seed_summarized(db_session, keywords=["k"], key=f"log{i}", published_at=NOW)
+    await db_session.commit()
+
+    class Down:
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            raise EmbeddingError("ollama embed request failed: 404 model not found")
+
+    with lede_log.at_level("WARNING", logger="lede.embedding"):
+        result = await _embed(db_session, Down(), batch_size=1)
+
+    assert result == EmbedResult(embedded=0, failed_batches=2)
+    records = _events(lede_log, "embedding_batch_failed")
+    assert len(records) == 2  # 실패한 배치마다 한 줄
+    assert all("404 model not found" in r.error and r.batch_size == 1 for r in records)
+    assert {r.first_summary_id for r in records} == set(
+        await db_session.scalars(select(Summary.id))
+    )
+    assert not any("요약" in str(vars(r)) for r in records)  # 요약 본문은 싣지 않는다
+
+
+# --- 요약: 저장할 수 없는 출력 · 저장 실패 격리 ---------------------------------
+
+
+async def test_nul_in_llm_output_is_stored_cleanly(db_session, verify_session):
+    """모델이 JSON 이스케이프로 NUL을 적어도(\\u0000) 요약은 저장된다 — dead-letter 0건.
+
+    예전 동작: 스키마를 통과한 NUL이 INSERT에서 DBAPIError를 냈고, 그 예외가 루프 밖으로
+    나가 배치를 죽였다. 대기 글은 id 순이라 같은 글이 매일 맨 앞에서 같은 일을 반복했다.
+    """
+    ids = await _seed_contents(db_session, 2)
+    body = '{"summary_lines": ["첫\\u0000째 줄", "둘째"], "keywords": ["do\\u0000cker"]}'
+    provider = _ollama(lambda request: httpx.Response(200, json={"message": {"content": body}}))
+    try:
+        result = await _summarize(db_session, provider)
+    finally:
+        await provider.aclose()
+
+    assert result == SummarizeResult(summarized=2)
+    rows = (await verify_session.execute(select(Summary.summary, Summary.keywords))).all()
+    assert [tuple(row) for row in rows] == [("첫째 줄\n둘째", ["docker"])] * 2
+    assert await _count(verify_session, DeadLetter) == 0
+    assert len(ids) == 2
+
+
+class UnstorableFirst(ScriptedProvider):
+    """첫 호출만 스키마 검증을 건너뛴 출력(NUL 포함)을 낸다 — "스키마가 놓친 저장 불가 값"."""
+
+    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+        self.call_count += 1
+        if self.call_count == 1:
+            return LLMSummary.model_construct(summary_lines=["a\x00b"], keywords=["k"])
+        return LLMSummary(summary_lines=[f"{title} 요약"], keywords=["k"])
+
+
+async def test_save_error_dead_letters_that_item_and_the_rest_are_summarized(
+    db_session, verify_session, lede_log
+):
+    """DB가 한 글의 요약을 거부해도 그 글만 dead-letter로 가고 뒤의 글은 요약된다."""
+    ids = await _seed_contents(db_session, 3)
+    provider = UnstorableFirst([])
+
+    with lede_log.at_level("WARNING", logger="lede.summarize"):
+        result = await _summarize(db_session, provider)
+
+    assert provider.call_count == 3  # 배치가 첫 글에서 죽지 않는다
+    assert (result.summarized, result.failed) == (2, 1)
+    assert set(await verify_session.scalars(select(Summary.content_id))) == set(ids[1:])
+    assert await _dead_letter_rows(verify_session) == [(ids[0], 1)]
+    error = await verify_session.scalar(select(DeadLetter.error))
+    assert error.startswith("save failed:")
+    [record] = _events(lede_log, "summarize_dead_lettered")
+    assert (record.content_id, record.stage) == (ids[0], "save")
+
+    # 다음 날 실행은 그 글을 다시 시도한다(여느 dead-letter와 같은 규칙) — 이번엔 저장된다
+    retry = ScriptedProvider([])
+    next_day = await _summarize(db_session, retry, now=NOW + NEXT_RUN)
+    assert (retry.call_count, next_day.summarized) == (1, 1)
+    assert await _count(verify_session, DeadLetter) == 0
+
+
+async def test_lost_connection_while_saving_propagates_without_dead_letters(
+    db_session, verify_session, monkeypatch
+):
+    """저장 중 연결이 끊긴 것은 글의 실패가 아니다 — 올리고, dead-letter를 쌓지 않는다.
+
+    DB 장애를 글마다 실패로 세면 장애 한 번이 dead-letter 50건이 된다.
+    """
+    await _seed_contents(db_session, 3)
+
+    async def connection_reset(self, **kwargs):
+        raise OperationalError("INSERT INTO summaries", {}, ConnectionResetError("reset by peer"))
+
+    monkeypatch.setattr(SummaryRepository, "add_if_absent", connection_reset)
+    provider = ScriptedProvider([])
+    with pytest.raises(OperationalError):
+        await _summarize(db_session, provider)
+    await db_session.rollback()
+
+    assert provider.call_count == 1  # 다음 글로 넘어가지 않는다
+    assert await _count(verify_session, DeadLetter) == 0
+    assert await _count(verify_session, Summary) == 0
+
+
+# --- 요약: 락 커넥션이 배치 도중 끊겨도 실행은 실패하지 않는다 --------------------
+
+
+class LockKiller(ScriptedProvider):
+    """n번째 호출에서 요약 실행 락을 쥔 백엔드를 끊는다(Postgres 재시작·유휴 연결 정리 흉내).
+
+    테스트 DB 유저는 자기 세션을 끊을 수 있다(pg_terminate_backend는 같은 role이면 허용).
+    """
+
+    def __init__(self, script: list, *, session: AsyncSession, kill_on_call: int) -> None:
+        super().__init__(script)
+        self._session = session
+        self._kill_on_call = kill_on_call
+        self.killed = 0
+
+    async def summarize(self, *, title: str, body: str) -> LLMSummary:
+        if self.call_count + 1 == self._kill_on_call:
+            pids = await self._session.scalars(
+                text(
+                    "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
+                    "AND database = "
+                    "(SELECT oid FROM pg_database WHERE datname = current_database())"
+                )
+            )
+            for pid in pids.all():
+                await self._session.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+                self.killed += 1
+        return await super().summarize(title=title, body=body)
+
+
+async def test_losing_the_lock_connection_mid_batch_does_not_fail_the_run(
+    db_session, verify_session, lede_log
+):
+    """예전 동작: finally의 unlock이 InterfaceError를 내, 전 건이 커밋된 배치가 실패한 잡으로
+    보고되고 뒤의 임베딩 단계까지 건너뛰었다."""
+    ids = await _seed_contents(db_session, 3)
+    provider = LockKiller([], session=verify_session, kill_on_call=2)
+
+    with lede_log.at_level("WARNING", logger="lede.summarize.lock"):
+        result = await _summarize(db_session, provider)
+
+    assert provider.killed == 1  # 전제: 락 커넥션을 실제로 끊었다
+    assert result == SummarizeResult(summarized=3)
+    assert set(await verify_session.scalars(select(Summary.content_id))) == set(ids)
+    events = [getattr(r, "event", "") for r in lede_log.records]
+    assert events.count("summarize_lock_release_failed") == 1
+
+    # 끊긴 커넥션의 락은 서버가 풀었다 — 다음 실행이 막히지 않는다
+    later = await _summarize(db_session, ScriptedProvider([]))
+    assert later == SummarizeResult()
+
+
+async def test_lock_connection_loss_does_not_mask_an_error_from_the_batch(
+    db_session, verify_session
+):
+    """본문이 낸 예외가 unlock 실패에 가려지면 안 된다 — 진짜 원인이 그대로 올라온다."""
+    await _seed_contents(db_session, 2)
+    provider = LockKiller(
+        ["ok", RuntimeError("worker bug")], session=verify_session, kill_on_call=2
+    )
+
+    with pytest.raises(RuntimeError, match="worker bug"):
+        await _summarize(db_session, provider)
+    await db_session.rollback()
+    assert provider.killed == 1
+    assert await _count(verify_session, Summary) == 1  # 앞의 요약은 커밋돼 있다
+
+
+async def test_cancellation_is_not_swallowed_when_the_lock_connection_is_gone(
+    db_session, verify_session
+):
+    """취소는 unlock 실패와 함께 와도 삼키지 않는다 — 워커 종료 시 Arq가 잡을 다시 돌린다."""
+    await _seed_contents(db_session, 2)
+    provider = LockKiller(["ok", asyncio.CancelledError()], session=verify_session, kill_on_call=2)
+    with pytest.raises(asyncio.CancelledError):
+        await _summarize(db_session, provider)
+    await db_session.rollback()

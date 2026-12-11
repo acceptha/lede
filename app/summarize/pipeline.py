@@ -4,11 +4,19 @@
 프로세스가 죽거나 잡 타임아웃에 걸렸을 때 그때까지의 요약이 전부 롤백되어 다시
 요약하게 된다("재요약 0회" 위반). LLM을 기다리는 동안에는 트랜잭션도 열어두지 않는다.
 
-오류는 세 갈래로 나뉜다 (분류는 app/llm/provider.py):
+오류는 "누구 탓인가"로 나뉜다 (분류는 app/llm/provider.py):
 - LLMRateLimitError  → 즉시 중단하고 호출부(잡)에 알린다. 잡이 full jitter로 재시도.
+- LLMConfigError     → 설정·인증 문제(401·403·404). 어느 글이든 같은 답이 오므로 즉시
+                       중단하고 오류 로그를 한 줄 남긴다. dead-letter에는 쌓지 않는다.
 - LLMTransientError  → 글 탓이 아니므로 dead-letter에 쌓지 않는다. 연속으로 나면
                        공급자가 죽은 것으로 보고 남은 글을 다음 실행으로 미룬다.
-- 그 외 LLMError     → dead-letter 기록(attempts++). 임계 횟수에 닿으면 park.
+- 그 외 LLMError     → 이 글의 실패. dead-letter 기록(attempts++). 임계 횟수에 닿으면 park.
+- 저장 실패          → 요약은 받았는데 INSERT가 거부된 경우. 연결이 끊긴 것이 아니면 그 글의
+                       실패다(같은 출력은 다시 넣어도 거부된다) → 롤백하고 dead-letter 기록,
+                       다음 글로 넘어간다. 연결 문제는 그대로 올린다(_is_item_save_error).
+
+실패는 종류마다 구조화 로그를 한 줄 남긴다(content_id와 오류 문구 — 본문은 싣지 않는다).
+결과 dict에는 건수만 있어서, 로그가 없으면 "왜 미뤄졌는지"가 어디에도 남지 않는다.
 
 dead-letter의 attempts는 "실행" 단위로 센다. 한 번 실패한 글은 재시도 간격
 (deadletter_retry_interval)이 지나기 전에는 다시 부르지 않는다 — 429로 잡이 몇 초 뒤
@@ -19,17 +27,37 @@ dead-letter의 attempts는 "실행" 단위로 센다. 한 번 실패한 글은 �
 skipped_concurrent=True로 돌아간다 — 같은 글로 LLM을 두 번 부르지 않기 위함.
 """
 
+import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deadletter.repository import SqlDeadLetterRepository
-from app.llm.provider import LLMError, LLMProvider, LLMRateLimitError, LLMTransientError
+from app.llm.provider import (
+    LLMConfigError,
+    LLMError,
+    LLMProvider,
+    LLMRateLimitError,
+    LLMTransientError,
+)
 from app.summarize.repository import SummaryRepository, summarize_run_lock
-from app.summarize.service import summarize_content
+from app.summarize.service import SummaryData, summarize_content
+
+logger = logging.getLogger("lede.summarize")
 
 JOB_TYPE = "summarize"
+
+# 로그에 싣는 오류 문구의 최대 글자 수. 오류 문구는 남이 만든다(pydantic 오류 하나가
+# 735 KB였던 적이 있다) — 로그 한 줄이 그만큼 커지지 않게 자른다. 전체는 필요 없다:
+# dead-letter로 가는 오류는 dead_letters.error에 2,000자까지 남는다.
+LOG_ERROR_CHARS = 500
+
+# 저장 실패를 "그 글의 실패"로 보지 않는 SQLSTATE 클래스(앞 두 글자) — DB나 연결의 문제다.
+# 08 연결 예외, 53 자원 부족(디스크·메모리·커넥션 수), 57 운영자 개입(서버 종료·쿼리 취소),
+# 58 시스템 오류. 이런 때 글마다 dead-letter를 쌓으면 DB 장애 한 번이 실패 50건이 된다.
+_DB_SIDE_SQLSTATE_CLASSES = frozenset({"08", "53", "57", "58"})
 
 # 일시 장애가 이만큼 연속되면 공급자가 내려간 것으로 보고 이번 실행을 접는다.
 # 죽은 서버에 남은 글마다 타임아웃(Ollama 120초)을 기다리지 않기 위함.
@@ -43,6 +71,10 @@ class SummarizeResult:
     failed: int = 0  # dead-letter에 기록된 건수
     deferred: int = 0  # 일시 장애·중단으로 다음 실행에 미뤄진 건수
     rate_limited: bool = False
+    # 429 응답이 알려 준 대기 시간(초, retry-after). 없으면 None. 잡이 재시도를 미룰 때 하한.
+    retry_after: float | None = None
+    # 설정·인증 문제로 실행을 접었다(API 키·모델 이름 등). 사람이 고쳐야 풀린다
+    config_error: bool = False
     # 다른 요약 실행이 진행 중이라 이번 실행은 아무것도 하지 않았다
     skipped_concurrent: bool = False
 
@@ -108,54 +140,179 @@ async def _summarize_batch(
         max_attempts=deadletter_max_attempts,
         failed_after=now - deadletter_retry_interval,
     )
-    pending = await repo.select_pending_contents(exclude_ids=excluded, limit=batch_limit)
+    rows = await repo.select_pending_contents(exclude_ids=excluded, limit=batch_limit)
+    # ORM 객체가 아니라 값으로 들고 돈다. 저장 실패 때 세션을 롤백하는데, 롤백은 세션에 붙은
+    # 객체를 전부 만료시킨다 — 그 뒤 content.title을 읽으면 async 세션에서는 지연 로딩이
+    # 불가능해 오류가 난다. 값(같은 문자열 객체를 가리킬 뿐 복사가 아니다)은 영향받지 않는다.
+    pending = [(row.id, row.title, row.content) for row in rows]
     await session.commit()  # 읽기 트랜잭션을 닫는다 — LLM 대기 동안 열어두지 않음
 
+    async def dead_letter(content_id: int, error: str) -> None:
+        await dead_letters.record(job_type=JOB_TYPE, content_id=content_id, error=error, now=now)
+        await session.commit()
+        result.failed += 1
+
     consecutive_transient = 0
-    for index, content in enumerate(pending):
+    for index, (content_id, title, body) in enumerate(pending):
         remaining = len(pending) - index
         try:
             data = await summarize_content(
-                title=content.title,
-                body=content.content,
+                title=title,
+                body=body,
                 provider=provider,
                 chars_per_min=chars_per_min,
                 max_chars=max_chars,
             )
-        except LLMRateLimitError:
+        except LLMRateLimitError as exc:
             result.rate_limited = True
+            result.retry_after = exc.retry_after
             result.deferred += remaining
+            logger.warning(
+                "summarize_rate_limited",
+                extra={
+                    "event": "summarize_rate_limited",
+                    "content_id": content_id,
+                    "retry_after": exc.retry_after,
+                    "deferred": remaining,
+                    "error": _clip(exc),
+                },
+            )
             break
-        except LLMTransientError:
+        except LLMConfigError as exc:
+            # 다음 글을 보내도 같은 답이 온다(틀린 키로 49번 더 부를 이유가 없다) → 즉시 중단.
+            # warning이 아니라 error: 기다리면 풀리는 일이 아니라 사람이 설정을 고쳐야 한다.
+            result.config_error = True
+            result.deferred += remaining
+            logger.error(
+                "summarize_config_error",
+                extra={
+                    "event": "summarize_config_error",
+                    "content_id": content_id,
+                    "deferred": remaining,
+                    "error": _clip(exc),
+                },
+            )
+            break
+        except LLMTransientError as exc:
             consecutive_transient += 1
-            if consecutive_transient >= TRANSIENT_ABORT_AFTER:
+            aborting = consecutive_transient >= TRANSIENT_ABORT_AFTER
+            logger.warning(
+                "summarize_transient_error",
+                extra={
+                    "event": "summarize_transient_error",
+                    "content_id": content_id,
+                    "consecutive": consecutive_transient,
+                    "aborting": aborting,
+                    "deferred": remaining if aborting else 1,
+                    "error": _clip(exc),
+                },
+            )
+            if aborting:
                 result.deferred += remaining
                 break
             result.deferred += 1
             continue
         except LLMError as exc:
-            await dead_letters.record(
-                job_type=JOB_TYPE, content_id=content.id, error=str(exc), now=now
+            await dead_letter(content_id, str(exc))
+            logger.warning(
+                "summarize_dead_lettered",
+                extra={
+                    "event": "summarize_dead_lettered",
+                    "content_id": content_id,
+                    "stage": "llm",
+                    "error": _clip(exc),
+                },
             )
-            await session.commit()
-            result.failed += 1
             consecutive_transient = 0
             continue
 
-        inserted = await repo.add_if_absent(
-            content_id=content.id,
-            summary=data.summary,
-            keywords=data.keywords,
-            reading_time=data.reading_time,
-        )
-        # 전에 실패했던 글이면 dead-letter 행을 같은 트랜잭션에서 지운다. 따로 커밋하면
-        # 그 사이에 죽었을 때 "요약은 있는데 실패 기록도 남은" 상태가 된다.
-        await dead_letters.clear(job_type=JOB_TYPE, content_id=content.id)
-        await session.commit()  # 건별 커밋 — 이후에 무슨 일이 나도 이 요약은 남는다
+        # 여기까지 왔으면 공급자는 응답했다 → 저장 결과와 무관하게 연속 장애 카운터를 끊는다
         consecutive_transient = 0
+        try:
+            inserted = await _save(repo, dead_letters, content_id, data)
+            await session.commit()  # 건별 커밋 — 이후에 무슨 일이 나도 이 요약은 남는다
+        except DBAPIError as exc:
+            if not _is_item_save_error(exc):
+                raise  # 연결·DB 쪽 문제 — 글을 벌주지 않고 잡을 실패로 남긴다
+            # 이 글의 출력이 저장을 거부당했다. 예외를 올리면 대기 글을 id 순으로 읽는 탓에
+            # 같은 글이 매 실행의 맨 앞에서 배치를 죽이고 뒤의 글은 영영 요약되지 않는다.
+            await session.rollback()
+            error = f"save failed: {type(exc.orig).__name__}: {exc.orig}"
+            await dead_letter(content_id, error)
+            logger.warning(
+                "summarize_dead_lettered",
+                extra={
+                    "event": "summarize_dead_lettered",
+                    "content_id": content_id,
+                    "stage": "save",
+                    "error": error[:LOG_ERROR_CHARS],
+                },
+            )
+            continue
         if inserted:
             result.summarized += 1
         else:
             result.cached_skipped += 1
 
     return result
+
+
+async def _save(
+    repo: SummaryRepository,
+    dead_letters: SqlDeadLetterRepository,
+    content_id: int,
+    data: SummaryData,
+) -> bool:
+    """요약 저장 + 그 글의 dead-letter 행 삭제를 한 트랜잭션에 싣는다. 커밋은 호출부.
+
+    전에 실패했던 글이면 dead-letter 행을 같은 트랜잭션에서 지운다. 따로 커밋하면
+    그 사이에 죽었을 때 "요약은 있는데 실패 기록도 남은" 상태가 된다.
+    """
+    inserted = await repo.add_if_absent(
+        content_id=content_id,
+        summary=data.summary,
+        keywords=data.keywords,
+        reading_time=data.reading_time,
+    )
+    await dead_letters.clear(job_type=JOB_TYPE, content_id=content_id)
+    return inserted
+
+
+def _is_item_save_error(exc: DBAPIError) -> bool:
+    """저장 실패가 "이 글의 값" 때문인가 — 아니면(연결·DB 쪽 문제) False.
+
+    False면 호출부가 예외를 그대로 올린다. Postgres가 내려갔는데 글마다 dead-letter를
+    쌓으려 들면 장애 한 번이 실패 50건으로 바뀐다(그 기록조차 실패하겠지만).
+
+    DB 쪽으로 보는 것: SQLAlchemy가 끊긴 연결로 판정한 경우(connection_invalidated),
+    드라이버의 연결·인터페이스 계열 예외, SQLSTATE 클래스 08·53·57·58.
+    그 밖의 서버 오류(22 데이터 예외, 23 제약 위반, 54 크기 한도 등)는 값의 문제다.
+
+    드라이버가 서버에 보내기도 전에 값을 거부한 경우(asyncpg DataError — 인코딩할 수 없는
+    문자열 등)는 SQLSTATE가 없고 SQLAlchemy에서는 InterfaceError로 보이지만, 원인은 값이다.
+    연결 끊김과 구분하려고 원본 예외가 ValueError 계열인지 본다(asyncpg DataError가 그렇다).
+    """
+    if exc.connection_invalidated:
+        return False
+    sqlstate = getattr(exc.orig, "sqlstate", None)
+    if isinstance(sqlstate, str):
+        return sqlstate[:2] not in _DB_SIDE_SQLSTATE_CLASSES
+    if isinstance(exc, InterfaceError | OperationalError):
+        return _caused_by_value_error(exc.orig)
+    return True
+
+
+def _caused_by_value_error(error: BaseException | None) -> bool:
+    """예외의 원인 사슬에 ValueError가 있는가 (드라이버가 값을 인코딩하지 못한 경우)."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ValueError):
+            return True
+        seen.add(id(error))
+        error = error.__cause__
+    return False
+
+
+def _clip(exc: BaseException) -> str:
+    """로그용 오류 문구 — 앞 LOG_ERROR_CHARS자만."""
+    return str(exc)[:LOG_ERROR_CHARS]

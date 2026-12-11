@@ -17,11 +17,16 @@
 - 임베딩 전략에서 관심사 임베딩이 실패하면 EmbeddingError가 그대로 올라간다. 아직 아무것도
   만들지 않은 시점이라 남는 것이 없고, 재시도는 선정부터 다시 한다.
 
+- 락을 lock_timeout_seconds 안에 잡지 못하면 DigestLockTimeoutError를 올린다. 그때까지
+  이 실행이 바꾼 것은 없다(밀린 것을 이미 보냈다면 그것은 커밋돼 있다). 잡은 발송 실패와
+  같은 결정론적 백오프로 재시도하고, 그동안 앞선 실행이 보냈으면 already_sent로 끝난다.
+
 락과 발송: 락은 sender.send()가 도는 동안에도 잡혀 있다(그래야 "확인 → 발송 → sent 기록"
 사이에 다른 실행이 끼어들지 못한다). 그 대가로 발송이 걸리는 시간만큼 트랜잭션과 DB 연결
 하나가 열린 채로 있고, 같은 유저의 다른 다이제스트 잡은 그동안 락에서 기다린다. 하루 한 통
 (유저당)이라 감당할 만하지만, 실제 sender(SES)는 반드시 타임아웃을 가져야 한다 — 응답 없는
-발송이 락을 잡고 있으면 뒤의 잡도 함께 멈춘다(끝은 잡 타임아웃: 연결이 닫히며 락이 풀린다).
+발송이 락을 잡고 있으면 뒤의 잡은 락 대기 상한(DIGEST_LOCK_TIMEOUT_SECONDS)마다 포기하고
+재시도하다가 실패로 끝난다. 락을 쥔 쪽 자신은 잡 타임아웃에서 연결이 닫히며 락이 풀린다.
 
 알려진 구멍: sender.send() 성공과 mark_sent 커밋 사이에 프로세스가 죽으면 재발송된다
 (at-least-once). 락은 "두 실행이 겹치는 것"을 막을 뿐 이 구간은 막지 못한다. DESIGN §8 참고.
@@ -49,6 +54,15 @@ logger = logging.getLogger("lede.digest")
 # 새 상태가 된다 — Literal로 두면 mypy가 잡는다.
 # (digests.status 컬럼의 값 pending·sent와는 다른 것이다 — 이쪽은 "이번 실행의 결과".)
 DigestStatus = Literal["no_seed_user", "skipped_no_items", "already_sent", "sent"]
+
+
+class DigestLockTimeoutError(Exception):
+    """유저별 다이제스트 락을 상한 안에 잡지 못했다 — 다른 실행이 아직 만들거나 보내는 중이다.
+
+    "지금은 못 하지만 다시 하면 될 일"이다. 잡(app/worker.py build_and_send_digest)이
+    결정론적 백오프로 재시도하고, 마지막 시도에서도 못 잡으면 이 이름으로 실패가 남는다.
+    발송이 실패한 것은 아니므로 EmailError와 별개의 유형이다 — 잡이 둘을 함께 잡는다.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +106,7 @@ async def build_and_send(
     top_n: int,
     candidate_days: int,
     embedding_provider: EmbeddingProvider | None = None,
+    lock_timeout_seconds: float,
 ) -> DigestResult:
     """user_email 유저의 digest_date 다이제스트를 만들고 발송한다.
 
@@ -107,6 +122,8 @@ async def build_and_send(
     strategy·top_n·candidate_days·timezone에 기본값을 두지 않는다. 값의 출처는 설정
     (app/config.py) 하나여야 한다 — 여기에도 기본값이 있으면 호출부가 인자를 빠뜨려도
     조용히 돌아간다.
+
+    락을 상한 안에 잡지 못하면 DigestLockTimeoutError(모듈 docstring).
     """
     repo = DigestRepository(session)
     user = await repo.get_user_by_email(email=user_email)
@@ -127,7 +144,7 @@ async def build_and_send(
         user_id=user_id, since=digest_date - timedelta(days=candidate_days), before=digest_date
     )
     for leftover_date in leftover_dates:
-        await repo.lock_user(user_id=user_id)
+        await _lock_or_raise(session, repo, user_id=user_id, timeout=lock_timeout_seconds)
         leftover = await repo.get_by_date(user_id=user_id, digest_date=leftover_date)
         views = await _pending_views(repo, leftover)
         if leftover is None or not views:
@@ -144,7 +161,7 @@ async def build_and_send(
             )
 
     # --- 2. digest_date의 다이제스트 -------------------------------------------------
-    await repo.lock_user(user_id=user_id)
+    await _lock_or_raise(session, repo, user_id=user_id, timeout=lock_timeout_seconds)
     # 락을 잡은 뒤에 읽는다. 락 전에 읽은 상태로 판단하면, 기다리는 동안 다른 실행이 만든
     # 다이제스트를 모르고 또 만들거나(UNIQUE 위반) 이미 보낸 것을 또 보낸다.
     digest = await repo.get_by_date(user_id=user_id, digest_date=digest_date)
@@ -177,6 +194,27 @@ async def build_and_send(
         session, repo, sender=sender, to=to, digest=digest, views=views, clock=clock
     )
     return _result(outcome.status, digest_id=outcome.digest_id, items=outcome.items, resent=resent)
+
+
+async def _lock_or_raise(
+    session: AsyncSession, repo: DigestRepository, *, user_id: int, timeout: float
+) -> None:
+    """유저별 락을 잡는다. timeout초 안에 못 잡으면 DigestLockTimeoutError.
+
+    올리기 전에 롤백한다. 이 시점의 트랜잭션에는 읽기만 있어 잃는 것이 없고(밀린 것을 보낸
+    결과는 날짜마다 이미 커밋됐다), 연결을 풀에 바로 돌려준다.
+    """
+    if await repo.lock_user(user_id=user_id, timeout=timeout):
+        return
+    await session.rollback()
+    logger.warning(
+        "digest_lock_timeout",
+        extra={"event": "digest_lock_timeout", "user_id": user_id, "waited_seconds": timeout},
+    )
+    raise DigestLockTimeoutError(
+        f"다이제스트 락을 {timeout:g}초 안에 잡지 못했습니다 (user_id={user_id}) — "
+        "같은 유저의 다른 다이제스트 실행이 진행 중입니다"
+    )
 
 
 def _result(

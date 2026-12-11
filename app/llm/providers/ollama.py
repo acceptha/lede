@@ -3,10 +3,11 @@
 - async httpx로 localhost:11434/api/chat 호출 (sync 블로킹 없음)
 - Ollama의 JSON 스키마 `format`으로 구조화 출력(summary_lines/keywords) 강제
 - 로컬 실행이라 비용 $0, rate limit 없음
-- 예외는 "다시 하면 될 일인가"로 나눈다 (DESIGN §5 "LLM 오류 분류"):
-  연결 실패·타임아웃·5xx → LLMTransientError(서버가 꺼져 있을 뿐 글 탓이 아님),
-  429 → LLMRateLimitError(잡 단위 full jitter 재시도),
-  그 외 4xx와 잘못된 출력(JSON이 아닌 본문·엉뚱한 모양 포함) → LLMError(이 글·이 요청의 문제)
+- 예외는 "누구 탓인가"로 나눈다 (DESIGN §5 "LLM 오류 분류", 분류표는 app/llm/provider.py):
+  연결 실패·타임아웃·408·409·5xx → LLMTransientError(서버가 꺼져 있을 뿐 글 탓이 아님),
+  429 → LLMRateLimitError(잡 단위 full jitter 재시도, retry-after가 있으면 싣는다),
+  404(모델을 내려받지 않음·이름 오타)·401·403 등 → LLMConfigError(설정 문제 — 실행을 즉시 접음),
+  400·413·422와 잘못된 출력(JSON이 아닌 본문·엉뚱한 모양 포함) → LLMError(이 글의 문제)
 - 어떤 응답이 와도 LLMError 계열만 밖으로 나간다 — 파이프라인은 그 계열만 잡으므로,
   다른 예외가 새면 글 한 건이 배치 전체를 멈춘다(실패 격리 위반)
 - usage(토큰)·소요 시간을 구조화 로깅 (cost=0)
@@ -16,8 +17,9 @@ import logging
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
-from app.llm.provider import LLMError, LLMRateLimitError, LLMTransientError
+from app.llm.provider import LLMError, LLMTransientError, classify_status
 from app.llm.schema import LLMSummary
 
 logger = logging.getLogger("lede.llm.ollama")
@@ -60,27 +62,47 @@ def _parse_response(data: Any) -> LLMSummary:
     content = message.get("content") if isinstance(message, dict) else None
     if not content:
         raise LLMError(f"ollama returned no content (keys={list(data)})")
+    # content가 문자열이 아닌 경우(숫자·객체)는 model_validate_json이 TypeError를 낸다 —
+    # 그것도 "엉뚱한 모양"이라 미리 걸러 영구 오류로 바꾼다.
+    if not isinstance(content, str):
+        raise LLMError(f"ollama returned non-string content ({type(content).__name__})")
+    # ValidationError만 잡는다(JSON이 깨진 경우도 pydantic은 ValidationError로 알린다).
+    # except Exception이면 검증 함수의 버그까지 dead-letter에 쌓여 글이 park되고 버그는 묻힌다.
     try:
         return LLMSummary.model_validate_json(content)
-    except Exception as exc:
+    except ValidationError as exc:
         raise LLMError(f"invalid structured output: {exc}") from exc
 
 
 def _to_llm_error(exc: httpx.HTTPError) -> LLMError:
     """httpx 예외 → 파이프라인 예외 (분류 기준은 app/llm/provider.py, Anthropic과 동일).
 
-    429 → LLMRateLimitError, 그 외 4xx → LLMError(영구), 나머지 → LLMTransientError.
+    상태가 있는 오류는 공통 분류표(classify_status)를 따르고, 나머지(연결 실패·타임아웃)는
+    LLMTransientError다.
+
+    - 404는 Ollama에서 거의 항상 "그 모델이 없다"(ollama pull을 안 했거나 OLLAMA_MODEL 오타)
+      이다. 글 탓으로 세면 사흘 뒤 밀린 글이 전부 park된다 → LLMConfigError.
+    - 429는 4xx지만 "지금은 바쁘다"는 뜻이다. 로컬 Ollama는 보통 주지 않지만 앞단에
+      프록시·게이트웨이를 두거나 원격 Ollama를 쓰면 올 수 있다.
+    메시지에 서버가 준 본문 앞부분을 싣는다 — Ollama는 원인을 본문에 적는다
+    (`{"error": "model 'x' not found"}`). 상태 코드만으로는 무엇을 고쳐야 할지 모른다.
     """
     if isinstance(exc, httpx.HTTPStatusError):
-        status = exc.response.status_code
-        # 429는 4xx지만 "요청이 잘못됐다"가 아니라 "지금은 바쁘다"는 뜻이다. 영구 오류로
-        # 두면 멀쩡한 글이 dead-letter에 쌓여 park된다. 로컬 Ollama는 보통 429를 주지
-        # 않지만, 앞단에 프록시·게이트웨이를 두거나 원격 Ollama를 쓰면 올 수 있다.
-        if status == 429:
-            return LLMRateLimitError(f"ollama rate limited: {exc!r}")
-        if status < 500:
-            return LLMError(f"ollama request rejected: {exc!r}")
+        response = exc.response
+        return classify_status(
+            response.status_code,
+            f"ollama HTTP {response.status_code}: {_body_excerpt(response)}",
+            headers=response.headers,
+        )
     return LLMTransientError(f"ollama unavailable: {exc!r}")
+
+
+def _body_excerpt(response: httpx.Response, limit: int = 200) -> str:
+    """오류 응답 본문의 앞부분. 본문을 읽을 수 없으면 빈 문자열 — 로그 때문에 죽지 않는다."""
+    try:
+        return response.text[:limit]
+    except Exception:  # 스트림이 닫혔거나 디코딩 실패 — 원인 문구가 없을 뿐이다
+        return ""
 
 
 def _ns_to_ms(value: Any) -> int:

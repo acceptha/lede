@@ -6,7 +6,9 @@
 """
 
 import asyncio
+import contextlib
 import inspect
+import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 
@@ -45,6 +47,42 @@ def _ctx(job_try: int = 1, **settings_overrides) -> dict:
         "embedding_provider": None,
         "email_sender": None,
     }
+
+
+class _LedeLog:
+    """'lede' 로거에 직접 붙여 모은 레코드. caplog과 같은 모양(records, at_level)으로 쓴다."""
+
+    def __init__(self) -> None:
+        self.records: list[logging.LogRecord] = []
+
+    def at_level(self, level: str, logger: str | None = None) -> contextlib.nullcontext[None]:
+        return contextlib.nullcontext()  # 핸들러가 이미 WARNING 이상을 전부 받는다
+
+
+def _events(log: "_LedeLog", event: str) -> list[logging.LogRecord]:
+    """모은 레코드 중 extra의 event가 일치하는 것만."""
+    return [r for r in log.records if getattr(r, "event", "") == event]
+
+
+@pytest.fixture
+def lede_log():
+    """lede.* 로거의 WARNING 이상 레코드를 모은다.
+
+    caplog을 쓰지 않는 이유: 다른 테스트가 app.main을 import하면 setup_logging이 'lede'
+    로거의 propagate를 끈다. caplog은 루트 로거에서 받으므로 실행 순서에 따라 레코드가
+    보이기도 안 보이기도 한다(tests/test_rss.py의 rss_log와 같은 이유·같은 방식).
+    """
+    log = _LedeLog()
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            log.records.append(record)
+
+    handler = _Collect(level=logging.WARNING)
+    logger = logging.getLogger("lede")
+    logger.addHandler(handler)
+    yield log
+    logger.removeHandler(handler)
 
 
 # --- run_pipeline: 수집 → 요약 → 임베딩, 끝나면 다이제스트 잡을 큐에 넣는다 ------
@@ -465,28 +503,75 @@ def _patch_summarize(monkeypatch, result: SummarizeResult) -> dict:
 
 
 @pytest.mark.parametrize("job_try", [1, 2, 3])
-async def test_summarize_rate_limited_retries_job_with_full_jitter(monkeypatch, job_try):
-    _patch_summarize(monkeypatch, SummarizeResult(summarized=1, rate_limited=True))
-    # jitter는 무작위라 값을 단언할 수 없다 → 워커가 보는 full_jitter를 고정값으로 바꿔
-    # "그 값이 Retry의 defer로 실려 가는지"와 "몇 번째 시도로 불렀는지"를 본다.
+@pytest.mark.parametrize("retry_after", [None, 42.0])
+async def test_summarize_rate_limited_retries_job_with_full_jitter(
+    monkeypatch, job_try, retry_after
+):
+    _patch_summarize(
+        monkeypatch, SummarizeResult(summarized=1, rate_limited=True, retry_after=retry_after)
+    )
+    # jitter는 무작위라 값을 단언할 수 없다 → 워커가 보는 rate_limit_delay를 고정값으로 바꿔
+    # "그 값이 Retry의 defer로 실려 가는지"와 "무엇을 넘겨 불렀는지"를 본다.
     # 이게 없으면 defer가 빠지거나 결정론적 백오프로 바뀌어도 Retry만 나면 통과한다.
-    seen: list[int] = []
+    seen: list[tuple[int, float | None]] = []
 
-    def fake_jitter(attempt: int) -> float:
-        seen.append(attempt)
+    def fake_delay(attempt: int, retry_after: float | None = None) -> float:
+        seen.append((attempt, retry_after))
         return 1.234
 
     def forbidden(attempt: int) -> float:
         raise AssertionError("LLM 재시도 경로는 결정론적 백오프를 쓰지 않는다 (DESIGN §5)")
 
-    monkeypatch.setattr(w, "full_jitter", fake_jitter)
+    monkeypatch.setattr(w, "rate_limit_delay", fake_delay)
     monkeypatch.setattr(w, "deterministic_backoff", forbidden)
 
     with pytest.raises(Retry) as excinfo:
         await w.summarize_pending(_ctx(job_try=job_try))
 
-    assert seen == [job_try]  # 시도 횟수가 그대로 넘어가야 상한이 지수로 자란다
+    # 시도 횟수가 그대로 넘어가야 상한이 지수로 자라고, 서버가 준 retry-after가 건너가야
+    # 하한으로 쓰인다(빠지면 서버가 말한 시각보다 일찍 다시 부른다)
+    assert seen == [(job_try, retry_after)]
     assert excinfo.value.defer_score == 1234  # arq는 defer를 ms 정수로 보관한다
+
+
+async def test_summarize_retry_waits_at_least_the_servers_retry_after(monkeypatch):
+    # 실제 rate_limit_delay로: jitter가 얼마로 뽑히든 대기는 retry-after 이상이다.
+    # 예전에는 첫 재시도가 [0, 2]초라 "60초 뒤에 오라"는 응답을 받고도 곧바로 다시 불렀다.
+    _patch_summarize(monkeypatch, SummarizeResult(rate_limited=True, retry_after=60.0))
+    for _ in range(20):
+        with pytest.raises(Retry) as excinfo:
+            await w.summarize_pending(_ctx(job_try=1))
+        assert 60_000 <= excinfo.value.defer_score <= 90_000  # 60초 + jitter [0, 30]초
+
+
+async def test_summarize_retry_logs_why_and_how_long(monkeypatch, lede_log):
+    _patch_summarize(
+        monkeypatch,
+        SummarizeResult(summarized=2, deferred=5, rate_limited=True, retry_after=30.0),
+    )
+    monkeypatch.setattr(w, "rate_limit_delay", lambda attempt, retry_after=None: 33.5)
+    with lede_log.at_level("WARNING", logger="lede.worker"), pytest.raises(Retry):
+        await w.summarize_pending(_ctx(job_try=2))
+
+    [record] = [
+        r for r in lede_log.records if getattr(r, "event", "") == "summarize_retry_scheduled"
+    ]
+    assert (record.job_try, record.defer_seconds, record.retry_after) == (2, 33.5, 30.0)
+    assert (record.summarized, record.deferred) == (2, 5)
+
+
+async def test_summarize_config_error_is_reported_not_retried(monkeypatch):
+    # 설정·인증 문제는 몇 분 뒤에 다시 돌아도 같은 답이다 → Retry로 바꾸지 않는다.
+    # 결과로 돌아가므로 run_pipeline은 이미 요약된 글로 다이제스트 잡을 건다.
+    _patch_summarize(monkeypatch, SummarizeResult(deferred=7, config_error=True))
+
+    def forbidden(*args, **kwargs) -> float:
+        raise AssertionError("설정 오류는 재시도 대상이 아니다")
+
+    monkeypatch.setattr(w, "rate_limit_delay", forbidden)
+    result = await w.summarize_pending(_ctx(job_try=1))
+    assert result["config_error"] is True
+    assert result["deferred"] == 7
 
 
 async def test_summarize_rate_limited_on_last_try_returns_instead_of_failing(monkeypatch):
@@ -525,6 +610,8 @@ async def test_summarize_without_rate_limit_returns_result(monkeypatch):
         "failed": 1,
         "deferred": 0,
         "rate_limited": False,
+        "retry_after": None,
+        "config_error": False,
         "skipped_concurrent": False,
     }
 
@@ -567,15 +654,29 @@ async def test_digest_transient_failure_retries_with_deterministic_backoff(
 ):
     _patch_digest(monkeypatch, error)
 
-    def forbidden(attempt: int) -> float:
+    def forbidden(*args, **kwargs) -> float:
         raise AssertionError("발송·임베딩 재시도 경로는 jitter를 쓰지 않는다 (DESIGN §5)")
 
-    monkeypatch.setattr(w, "full_jitter", forbidden)
+    # 워커가 jitter에 닿는 길은 rate_limit_delay 하나다(그 안에서 full_jitter를 부른다)
+    monkeypatch.setattr(w, "rate_limit_delay", forbidden)
 
     with pytest.raises(Retry) as excinfo:
         await w.build_and_send_digest(_ctx(job_try=job_try), "2026-12-10")
     # base(2.0)·2**(job_try-1)초. jitter가 없으므로 값이 정확히 일치한다
     assert excinfo.value.defer_score == defer_ms
+
+
+@pytest.mark.parametrize("error", TRANSIENT_DIGEST_ERRORS, ids=["email", "embedding"])
+async def test_digest_retry_logs_the_error_that_caused_it(monkeypatch, lede_log, error):
+    # Retry로 바꾸면서 원인 사슬을 끊는다(from None). 로그가 없으면 1~3번째 시도의 오류
+    # 문구("ses down")는 어디에도 남지 않는다.
+    _patch_digest(monkeypatch, error)
+    with lede_log.at_level("WARNING", logger="lede.worker"), pytest.raises(Retry):
+        await w.build_and_send_digest(_ctx(job_try=2), "2026-12-10")
+
+    [record] = _events(lede_log, "digest_retry_scheduled")
+    assert record.error == f"{type(error).__name__}: {error}"
+    assert (record.digest_date, record.job_try, record.defer_seconds) == ("2026-12-10", 2, 4.0)
 
 
 @pytest.mark.parametrize("error", TRANSIENT_DIGEST_ERRORS, ids=["email", "embedding"])
@@ -669,3 +770,38 @@ async def test_digest_date_defaults_to_schedule_timezone_today(monkeypatch):
     await w.build_and_send_digest(_ctx(schedule_timezone="UTC"))
     assert seen["digest_date"] == date(2026, 1, 2)
     assert zones == ["UTC"]  # 타임존도 ctx의 설정에서
+
+
+# --- WorkerSettings: 프로세스·인프라 쪽 설정 (DESIGN §2·§8) ---
+
+
+def test_worker_refreshes_health_key_every_minute():
+    """compose의 worker healthcheck(`arq --check`)가 읽는 키의 갱신 주기.
+
+    Arq 기본값은 3,600초이고 키의 만료가 주기 + 1초라, 기본값이면 죽은 워커가 최대 1시간
+    동안 healthy로 보인다. 값을 바꾸면 docker-compose.yml의 healthcheck 주석도 함께 볼 것.
+    """
+    from arq.worker import get_kwargs
+
+    assert w.WorkerSettings.health_check_interval == 60
+    # Arq가 실제로 읽는 이름인지 — 오타면 조용히 무시되고 기본값(1시간)이 적용된다
+    assert get_kwargs(w.WorkerSettings)["health_check_interval"] == 60
+
+
+def test_run_pipeline_keeps_its_result_for_a_day_but_others_do_not():
+    """run_pipeline만 결과를 24시간 남긴다 — 스케줄러의 기동 시 따라잡기가 이미 끝난
+    그날의 파이프라인을 다시 걸지 못하게 하는 것이 이 결과 키다(app/scheduler.py).
+
+    워커 기본값(keep_result)은 건드리지 않는다: 다이제스트 잡이 시도 횟수를 넘겨 실패했을
+    때의 보관 시간이 그 기본값이고(DIGEST_JOB 주석), 그것까지 하루로 늘 이유가 없다.
+    """
+    from arq.worker import get_kwargs
+
+    (pipeline,) = [
+        f
+        for f in w.WorkerSettings.functions
+        if isinstance(f, Function) and f.coroutine is w.run_pipeline
+    ]
+    assert pipeline.name == "run_pipeline"  # 스케줄러가 이 이름으로 건다
+    assert pipeline.keep_result_s == 86_400
+    assert "keep_result" not in get_kwargs(w.WorkerSettings)

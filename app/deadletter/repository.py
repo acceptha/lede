@@ -16,6 +16,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import DeadLetter
 
+# dead_letters.error에 저장하는 최대 글자 수. 컬럼은 길이 제한이 없는 text이고 오류 문구는
+# 남이 만든다 — 원소 2,000개짜리 잘못된 배열에 대한 pydantic ValidationError는 735 KB였고,
+# 그대로 저장되어 GET /dead-letters 응답에 통째로 실렸다. 2,000자는 pydantic 오류 항목
+# 십여 개가 들어가는 길이라 "왜 실패했는지"는 읽을 수 있다.
+MAX_ERROR_CHARS = 2000
+_TRUNCATED_MARK = "… (잘림)"
+
+
+def truncate_error(error: str) -> str:
+    """오류 문구를 MAX_ERROR_CHARS자 이하로 자른다. 잘랐으면 끝에 표시를 남긴다.
+
+    NUL도 지운다 — text 컬럼에 넣을 수 없어서, 오류 문구에 섞이면 실패를 기록하는 문이
+    실패한다(모델 출력이나 DB 오류 문구가 입력을 그대로 인용하는 경우).
+    """
+    error = error.replace("\x00", "")
+    if len(error) <= MAX_ERROR_CHARS:
+        return error
+    return error[: MAX_ERROR_CHARS - len(_TRUNCATED_MARK)] + _TRUNCATED_MARK
+
 
 class DeadLetterRepository(Protocol):
     async def record(self, *, job_type: str, content_id: int | None, error: str) -> None: ...
@@ -37,7 +56,10 @@ class SqlDeadLetterRepository:
         요약 파이프라인은 now를 준다 — 재시도 간격(excluded_content_ids)을 같은 시계로
         재야 하기 때문이다. 쓰는 쪽은 DB 시계, 읽는 쪽은 앱 시계면 두 시계의 차이만큼
         간격이 어긋나고, 테스트에서 시각을 주입할 수도 없다.
+
+        error는 여기서 자른다(truncate_error) — 기록하는 곳이 한 군데라 호출부가 잊을 수 없다.
         """
+        error = truncate_error(error)
         values: dict[str, Any] = dict(
             job_type=job_type, content_id=content_id, error=error, attempts=1
         )

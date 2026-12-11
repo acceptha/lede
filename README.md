@@ -60,6 +60,9 @@ cp .env.example .env          # 필요 시 값 수정 (LLM_PROVIDER 등)
 docker compose up -d --build  # postgres + redis + migrate(1회) + app + worker(+scheduler)
 ```
 - `migrate` 단계가 **마이그레이션(alembic) + seed**를 먼저 수행하고, 성공하면 app과 worker가 뜹니다. worker 컨테이너는 스케줄러(별도 프로세스)와 Arq 워커를 함께 띄우며, 둘 중 하나가 죽으면 컨테이너가 재시작됩니다.
+- 스케줄러는 예정 시각(`SCHEDULE_HOUR`, 기본 08:00 KST)을 **지나서 뜨면 오늘 분을 바로 한 번** 겁니다(예정 시각 무렵의 재시작으로 그날 실행을 잃지 않기 위한 따라잡기). 같은 날 다시 띄워도 한 번만 돕니다. 원치 않으면 `.env`에 `SCHEDULE_CATCH_UP=false`.
+- host의 5433(Postgres)·6379(Redis) 포트가 이미 쓰이고 있으면 `.env`의 `POSTGRES_HOST_PORT`·`REDIS_HOST_PORT`로 옮깁니다.
+- 상태 확인: `docker compose ps`(app·worker·postgres·redis 모두 `healthy`). 기동을 기다리려면 `docker compose up -d --build --wait`. `docker compose stop`은 워커가 실행 중인 잡을 취소하고 정리한 뒤 끝납니다(잡은 다음 기동 때 다시 돕니다).
 - 수신자는 `.env`의 `SEED_USER_EMAIL`로 정합니다(기본값 `me@example.com`).
 - API: http://localhost:8000/docs (Swagger UI = 관리자 콘솔), 헬스: `/health`
 

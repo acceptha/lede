@@ -234,3 +234,83 @@ def test_deadletter_retry_interval_rejects_negative():
     with pytest.raises(ValidationError) as exc:
         _settings(deadletter_retry_interval_hours=-1)
     assert exc.value.errors()[0]["loc"] == ("deadletter_retry_interval_hours",)
+
+
+# --- DB 시간 상한 · 다이제스트 락 대기 · 준비 상태 확인 ---------------------------
+
+
+def test_db_timeout_defaults(monkeypatch):
+    for name in (
+        "DB_CONNECT_TIMEOUT_SECONDS",
+        "DB_STATEMENT_TIMEOUT_SECONDS",
+        "DIGEST_LOCK_TIMEOUT_SECONDS",
+        "HEALTH_READY_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = _settings()
+    assert settings.db_connect_timeout_seconds == 5.0
+    assert settings.db_statement_timeout_seconds == 30.0
+    assert settings.digest_lock_timeout_seconds == 60.0
+    assert settings.health_ready_timeout_seconds == 2.0
+
+
+def test_default_timeouts_keep_their_order(monkeypatch):
+    """기본값 사이의 관계를 고정한다 — 숫자 하나만 바꿔 근거가 깨지는 것을 막는다."""
+    from app import worker
+
+    for name in (
+        "DB_CONNECT_TIMEOUT_SECONDS",
+        "DB_STATEMENT_TIMEOUT_SECONDS",
+        "DIGEST_LOCK_TIMEOUT_SECONDS",
+        "HEALTH_READY_TIMEOUT_SECONDS",
+        "DIGEST_CANDIDATE_DAYS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = _settings()
+    # 준비 상태 확인은 연결 상한을 다 기다리지 않는다
+    assert settings.health_ready_timeout_seconds < settings.db_connect_timeout_seconds
+    # 문 하나가 잡 타임아웃까지 붙잡지 못한다
+    assert settings.db_statement_timeout_seconds < worker.JOB_TIMEOUT_SECONDS
+    # 락은 밀린 날짜마다 다시 잡는다 — 최악의 대기 합이 잡 타임아웃 안에 든다
+    worst_lock_wait = (settings.digest_candidate_days + 1) * settings.digest_lock_timeout_seconds
+    assert worst_lock_wait < worker.JOB_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    "field,accepted,rejected",
+    [
+        ("db_connect_timeout_seconds", [0.1, 60], [0, -1, 60.1]),
+        # 0.001초 = 1 ms. 그 아래는 ms 정수로 반올림하면 0("제한 없음")이 된다
+        ("db_statement_timeout_seconds", [0.001, 600], [0, 0.0004, -1, 600.1]),
+        ("digest_lock_timeout_seconds", [0.1, 300], [0, -1, 300.1]),
+        ("health_ready_timeout_seconds", [0.1, 30], [0, -1, 30.1]),
+    ],
+)
+def test_timeout_settings_validate_their_range(field, accepted, rejected):
+    for good in accepted:
+        assert getattr(_settings(**{field: good}), field) == good
+    for bad in rejected:
+        with pytest.raises(ValidationError) as exc:
+            _settings(**{field: bad})
+        assert exc.value.errors()[0]["loc"] == (field,)
+
+
+def test_connect_args_carry_the_timeouts_to_the_driver():
+    # 설정 → asyncpg.connect() 인자. 서버 쪽 값은 ms 문자열이고, 드라이버 쪽 상한은 서버
+    # 쪽보다 길다(서버가 먼저 끊어야 오류가 분명하다 — app/db/session.py).
+    from app.db.session import CLIENT_TIMEOUT_MARGIN_SECONDS, build_connect_args
+
+    args = build_connect_args(
+        _settings(db_connect_timeout_seconds=3, db_statement_timeout_seconds=1.5)
+    )
+    assert args["timeout"] == 3
+    assert args["server_settings"] == {"statement_timeout": "1500"}
+    assert args["command_timeout"] == 1.5 + CLIENT_TIMEOUT_MARGIN_SECONDS
+    assert args["command_timeout"] > 1.5
+
+
+def test_smallest_statement_timeout_does_not_round_to_unlimited():
+    from app.db.session import build_connect_args
+
+    args = build_connect_args(_settings(db_statement_timeout_seconds=0.001))
+    assert args["server_settings"]["statement_timeout"] == "1"  # 0이면 제한 없음

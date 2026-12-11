@@ -6,6 +6,7 @@
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.config import Settings, get_settings
 from app.db.session import get_session
@@ -324,3 +325,57 @@ def test_seed_user_dependency_maps_missing_user_to_503(method, path, body):
     # 오버라이드한 설정의 이메일이 본문에 실린다 = 설정이 의존성으로 주입됐다
     assert resp.json() == {"detail": "seed user 없음: nobody@x.com (`python -m app.seed` 실행)"}
     assert session.commits == 0  # 유저를 못 찾았으면 쓴 것도 없다
+
+
+# --- DB에 닿지 못함 → 503 (app/main.py의 database_unavailable 핸들러) ----------------
+
+
+class UnreachableDbRepo:
+    """DB가 내려간 상태를 흉내 낸다 — 어느 메서드든 첫 쿼리에서 연결 오류가 난다."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def add(self, keywords: list[str]) -> None:
+        raise self._error
+
+    async def list(self) -> list[str]:
+        raise self._error
+
+    async def remove(self, keyword: str) -> None:
+        raise self._error
+
+
+# 예외 메시지에 넣는 표식 — 응답 본문에 보이면 접속 정보가 샌 것이다.
+_DB_SECRET = "lede:pw@db-internal:5432"
+
+_DB_DOWN_ERRORS = [
+    OperationalError("SELECT 1", {}, Exception(f"connection lost {_DB_SECRET}")),
+    InterfaceError("SELECT 1", {}, Exception(f"connection is closed {_DB_SECRET}")),
+    ConnectionRefusedError(f"connect call failed {_DB_SECRET}"),
+    TimeoutError(f"connect timed out {_DB_SECRET}"),
+]
+
+
+@pytest.mark.parametrize("error", _DB_DOWN_ERRORS, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize(
+    "method,path,body",
+    [
+        ("GET", "/interests", None),
+        ("POST", "/interests", {"keywords": ["python"]}),
+        ("DELETE", "/interests/python", None),
+    ],
+)
+def test_unreachable_database_is_503_without_details(session, method, path, body, error):
+    # 전에는 원인 없는 500 "Internal Server Error"였다. DB가 내려간 것은 코드 버그가 아니라
+    # "지금은 안 된다"이므로 503이고, 본문에는 접속 정보·SQL 없이 고정 문구만 나간다.
+    app.dependency_overrides[get_interest_repo] = lambda: UnreachableDbRepo(error)
+    app.dependency_overrides[get_session] = lambda: session
+    try:
+        resp = TestClient(app).request(method, path, json=body)
+    finally:
+        app.dependency_overrides.clear()
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "database unavailable"}
+    assert _DB_SECRET not in resp.text
+    assert session.commits == 0
