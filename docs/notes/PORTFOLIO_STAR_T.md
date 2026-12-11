@@ -10,7 +10,7 @@
 
 **핵심 역량**: 비동기 파이프라인 설계 · 실패 처리(재시도/격리/dead-letter) · LLM 비용 최적화
 
-**기술 스택**: Python 3.12 · FastAPI · Arq(async 워커) · APScheduler · PostgreSQL(+pgvector) · Redis · SQLAlchemy(async)/Alembic · httpx · Docker Compose · GitHub Actions · pytest(61개, LLM 실호출 0회)
+**기술 스택**: Python 3.12 · FastAPI · Arq(async 워커) · APScheduler · PostgreSQL(+pgvector) · Redis · SQLAlchemy(async)/Alembic · httpx · Docker Compose · GitHub Actions · pytest(이 문서를 처음 쓸 때 61개 → 2026-12 리뷰 뒤 1,111개, LLM 실호출 0회)
 
 **핵심 성과 3줄**
 1. LLM 요약 파이프라인에 `content_hash` 캐싱 적용 → 재실행 시 LLM 호출 **3회 → 0회, 4,229토큰 → 0토큰, 79.7초 → ~0초** (실측)
@@ -38,22 +38,25 @@
 
 ```
 APScheduler ──(매일 08:00, run_pipeline enqueue)──▶ Redis 큐 ──▶ Arq Worker
-  collect_feeds → summarize_pending → embed_pending → build_and_send_digest
-     contents(DB)     summaries(캐싱)     pgvector        digests(발송 1회 보장)
+  run_pipeline: collect_feeds → summarize_pending → embed_pending ──(끝나면 enqueue)──▶ build_and_send_digest
+                  contents(DB)     summaries(캐싱)     pgvector                          digests(발송 1회 보장)
 
-FastAPI: /interests(관심사 CRUD) · /dead-letters(관측) · /docs(Swagger)
+FastAPI: /interests(관심사 CRUD) · /dead-letters(관측) · /health · /docs(Swagger)
 ```
+
+(2026-12 리뷰에서 발송을 별도 잡으로 분리했다 — 재시도 횟수를 따로 세어, 발송 실패가 수집·요약을 다시 돌리지 않게 하려는 것. 그 전 구현은 한 잡이 네 단계를 차례로 불렀다.)
 
 **해결 (Action) 2 — idempotency를 코드가 아닌 DB 제약으로 강제**
 
 - 요약 캐시: `contents.content_hash` UNIQUE + `INSERT ... ON CONFLICT` → 같은 글 재요약 0회
 - 발송: `digests(user_id, digest_date)` UNIQUE → 하루 1통 보장. "재시도를 못 하게 막는 게 아니라, 재시도해도 안전하게" 설계
+- (2026-12 리뷰 보강) UNIQUE는 "두 번째 행"만 막는다는 지적을 받고, 겹쳐 도는 실행을 유저별 advisory lock과 `pending → sent` 조건부 UPDATE로 직렬화. 끝내 실패한 발송은 다음 실행이 다시 보냄
 
 **해결 (Action) 3 — 실패 유형별로 다른 재시도 전략**
 
-- **LLM 경로 = full jitter** (`random(0, base × 2^attempt)`): 병렬 요약이 공유 rate limit(429)에 걸리면 동시 실패→동시 재시도하는 thundering herd 발생 → 무작위 대기로 분산
+- **LLM 경로 = full jitter** (`random(0, min(cap, base × 2^(시도−1)))`, base 30초): 공유 rate limit(429)에 걸린 호출들이 같은 간격으로 기다렸다 동시에 재시도하는 thundering herd → 무작위 대기로 분산. 서버가 준 `retry-after`는 하한으로 지킴
 - **RSS·이메일 발송 경로 = 결정론적 지수 백오프**: 피드마다 호스트가 다르고 발송은 하루 1통이라 herd가 없음 → 무작위화는 불필요한 복잡도. 누락이 아닌 의도적 구분임을 설계 문서에 명시 (발송 sender는 현재 Fake — SES 실발송은 미구현)
-- 요약이 영구 오류로 3회 실패 시 `dead_letters` 테이블에 park(retry-then-park, 공급자 일시 장애는 세지 않음) → 한 콘텐츠의 영구 실패가 파이프라인 전체를 멈추지 않음. `GET /dead-letters`로 관측
+- 요약이 글 탓인 오류(잘못된 출력, 400·413·422)로 3회 실패 시 `dead_letters` 테이블에 park(retry-then-park. 공급자 일시 장애와 설정·인증 오류는 세지 않음) → 한 콘텐츠의 영구 실패가 파이프라인 전체를 멈추지 않음. `GET /dead-letters`로 관측
 
 **해결 (Action) 4 — LLM 비용을 추상화·캐싱·측정으로 통제**
 
@@ -66,10 +69,10 @@ FastAPI: /interests(관심사 CRUD) · /dead-letters(관측) · /docs(Swagger)
 | 액션 | Before → After (측정 방법) |
 |---|---|
 | content_hash 캐싱 | 재실행 시 LLM 호출 3회 → **0회**, 4,229토큰 → **0**, 79.7s → **~0s** (구조화 로그의 `llm_usage` 집계, EXAONE 3.5 로컬 3건) |
-| FakeProvider 주입 | 테스트 119개 전체 실행 중 LLM 실호출·비용 **0** (provider `call_count`로 검증) |
+| FakeProvider 주입 | 테스트 1,111개(단위 986 + 통합 125) 전체 실행 중 LLM 실호출·비용 **0** (provider `call_count`로 검증) |
 | provider 추상화 | Anthropic → Ollama 교체 시 파이프라인 코드 수정 **0줄** (env 1줄) |
 | UNIQUE 제약 idempotency | 파이프라인 2회 연속 실행 시 재요약 0회·중복 발송 0회 (실 Postgres 통합 테스트로 자동 증명) |
-| 임베딩 점수 전략 추가(V3) | 토큰이 안 겹치는 `AI↔인공지능` 매칭 Jaccard 0.000 → 코사인 **0.828** (bge-m3, pgvector) |
+| 임베딩 점수 전략 추가(V3) | 토큰이 안 겹치는 `AI↔인공지능` 매칭 Jaccard 0.000 → 코사인 **0.828** (bge-m3. 벡터는 pgvector에 저장, 코사인은 파이썬에서 계산) |
 
 **배운 점 (Takeaway)**
 
@@ -92,7 +95,7 @@ FastAPI: /interests(관심사 CRUD) · /dead-letters(관측) · /docs(Swagger)
 
 - **문서가 SSOT**: 기술 결정을 코드보다 먼저 DESIGN.md에 대안 비교와 함께 기록. 구현이 설계와 달라지면 문서를 먼저 수정
 - **수직 슬라이스 우선**: "수집→요약→발송" 한 줄기를 먼저 관통 후 확장. 커밋 히스토리가 이 순서 그대로 남아 있음 (conventional commits, 커밋 본문에 설계 조항 참조)
-- **리뷰 가능한 산출물**: `docker compose up` 한 줄 재현, CI(GitHub Actions ruff+pytest 2잡), 예상 면접 Q&A 문서(docs/notes/INTERVIEW.md)까지 리뷰어 관점으로 준비
+- **리뷰 가능한 산출물**: `docker compose up` 한 줄 재현, CI(GitHub Actions 3잡 — `test`: ruff·mypy·단위 테스트·이미지 빌드, `integration`: 실 Postgres 통합 테스트, `compose`: 전체 스택 기동 확인), 예상 면접 Q&A 문서(docs/notes/INTERVIEW.md)까지 리뷰어 관점으로 준비
 
 ---
 

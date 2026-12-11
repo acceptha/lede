@@ -8,4 +8,6 @@
 | [INTERVIEW.md](./INTERVIEW.md) | 예상 면접 질문과 답변 포인트 |
 | [STUDY_CURRICULUM.md](./STUDY_CURRICULUM.md) · [STUDY_NOTES.md](./STUDY_NOTES.md) · [PRACTICE.md](./PRACTICE.md) | 코드 학습 커리큘럼·노트·실습 |
 
-> **주의 (2026-12-10):** 리팩터링에 맞춰 면접·포트폴리오 문서와 학습 노트의 코드 위치·수치는 고쳤다. 다만 `STUDY_NOTES.md`·`PRACTICE.md`의 긴 설명 본문은 리팩터링 전 구조(잡 안에 로직이 있던 때)를 따라 쓴 부분이 남아 있다 — 잡 본체는 이제 `app/collect/pipeline.py`, `app/summarize/pipeline.py`, `app/embedding/pipeline.py`, `app/digest/pipeline.py`에 있다. 바뀐 내용은 DESIGN.md v1.4 개정 항목 참고.
+> **기준 (2026-12-11, DESIGN.md v1.10):** 이 폴더의 모든 문서를 이 날짜의 코드에 맞춰 다시 확인했다 — 잡 구조(잡 둘), 발송 멱등성(장치 넷), 오류 분류, dead-letter, 테스트 수·CI, 로그 형식, compose 구성. 잡 본체는 `app/collect/pipeline.py`, `app/summarize/pipeline.py`, `app/embedding/pipeline.py`, `app/digest/pipeline.py`에 있고 `app/worker.py`의 잡은 그것을 부르는 얇은 래퍼다. 무엇이 왜 바뀌었는지는 DESIGN.md 맨 위의 개정 항목(v1.4~v1.10) 참고.
+>
+> **노트를 코드와 다시 맞춰 보는 법:** 노트는 코드 위치를 줄 번호가 아니라 **파일 + 함수(클래스) 이름**으로 적는다. 의심스러운 문장이 있으면 그 이름을 검색한다(예: `grep -rn "def lock_user" app/`). 이름이 안 나오면 그 문장은 낡은 것이다. 숫자(테스트 수 등)는 `uv run pytest --collect-only -q`처럼 명령으로 다시 센다. 노트와 코드가 다르면 코드가 맞다.
