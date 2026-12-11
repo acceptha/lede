@@ -133,15 +133,18 @@ def test_adversarial_256kb_input_finishes_quickly(unit: str) -> None:
 
 @pytest.mark.parametrize("unit", _ADVERSARIAL_UNITS[:2])
 def test_time_grows_linearly_with_input_length(unit: str) -> None:
-    # 길이를 4배로 늘리면 선형은 시간이 약 4배, 제곱은 약 16배가 된다. 그 사이인 10배를
-    # 기준으로 삼는다. 한 번의 측정은 다른 프로세스에 밀려 튈 수 있으므로 세 번 중
-    # 가장 빠른 값끼리 비교한다. 크기는 측정값이 타이머 잡음보다 충분히 크도록 잡았다
-    # (512 KB에 약 0.03~0.1초).
+    # 길이를 8배로 늘리면 선형은 시간이 약 8배, 제곱은 약 64배가 된다. 그 사이인 24배를
+    # 기준으로 삼는다. 4배·10배 기준이던 때는 선형(4배)과 기준(10배)의 간격이 2.5배뿐이라
+    # 공유 CI 러너의 잡음만으로 넘었다(실측 10.07배로 실패). 배수를 키워 선형과 제곱의
+    # 간격을 8배로 벌리고, 기준까지의 여유를 양쪽 3배 안팎으로 둔다.
+    # 한 번의 측정은 다른 프로세스에 밀려 튈 수 있으므로 여러 번 중 가장 빠른 값끼리
+    # 비교한다. 작은 쪽은 값이 작아 잡음에 더 민감하므로 더 많이 잰다. 크기는 측정값이
+    # 타이머 잡음보다 충분히 크도록 잡았다(512 KB에 약 0.03~0.1초).
     small = unit * (512 * 1024 // len(unit))
-    large = small * 4
-    fastest_small = min(_elapsed(small) for _ in range(3))
+    large = small * 8
+    fastest_small = min(_elapsed(small) for _ in range(5))
     fastest_large = min(_elapsed(large) for _ in range(3))
-    assert fastest_large < fastest_small * 10
+    assert fastest_large < fastest_small * 24
 
 
 def test_nested_lists_keep_each_item_on_its_own_line() -> None:
